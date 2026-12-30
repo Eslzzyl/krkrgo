@@ -30,15 +30,15 @@ System cursor positioning uses the runtime's desktop coordinate state for determ
 
 ## Dependencies
 
-Versions below are declared by [`go.mod`](../go.mod), whose module directive is `go 1.25.0`. A dependency declaration does not guarantee every backend or feature on every platform.
+Versions below are declared by [`go.mod`](../go.mod), whose module directive is `go 1.27.4`. A dependency declaration does not guarantee every backend or feature on every platform.
 
 | Module | Version/status | Current role |
 | --- | --- | --- |
-| `github.com/hajimehoshi/ebiten/v2` | `v2.10.4` | Selected engine for host input, windowing, rendering, and optional audio. |
+| `github.com/hajimehoshi/ebiten/v2` | `v2.10.7` | Selected engine for host input, windowing, rendering, and optional audio. |
 | `github.com/atotto/clipboard` | `v0.1.4` | Clipboard text reads/writes. |
-| `golang.org/x/text` | `v0.41.0` | Shift_JIS/text decoding and transformation. |
-| `golang.org/x/image` | `v0.45.0` | Font/OpenType interfaces and fixed-point text layout. |
-| `github.com/ebitengine/oto/v3` | `v3.5.0` indirect | Ebitengine device-audio path, used only through opt-in `host.AudioOutput`. |
+| `golang.org/x/text` | `v0.45.0` | Shift_JIS/text decoding and transformation. |
+| `golang.org/x/image` | `v0.49.0` | Font/OpenType interfaces and fixed-point text layout. |
+| `github.com/ebitengine/oto/v3` | `v3.5.1` indirect | Ebitengine device-audio path, used only through opt-in `host.AudioOutput`. |
 | `github.com/jfreymuth/pulse` | `v0.1.3` indirect | Present in the Ebitengine audio dependency graph. |
 
 ## Platform policy and limits

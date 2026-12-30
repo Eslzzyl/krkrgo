@@ -146,7 +146,7 @@ After changing any JSON catalog, regenerate the accessors and commit both the
 catalog and the generated file:
 
 ```sh
-go run github.com/egoist/mygo/cmd/mygo@v0.5.5 generate
+go run github.com/egoist/mygo/cmd/mygo@v0.11.1 generate
 go test ./internal/launcher/...
 ```
 
