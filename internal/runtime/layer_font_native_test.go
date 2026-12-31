@@ -650,6 +650,38 @@ func TestNativeLayerDrawTextRendersConfiguredEdgeShadow(t *testing.T) {
 	}
 }
 
+func TestNativeLayerDrawTextShadowPreservesDistinctGlyphMasks(t *testing.T) {
+	services := DefaultServices()
+	face := newSharedGrayGlyphFace()
+	if err := services.RegisterFontFace("SharedGrayGlyph", face); err != nil {
+		t.Fatal(err)
+	}
+	session := NewSession(services, 10_000)
+	value, err := session.Evaluate(`
+		l = new Layer();
+		l.font.face = "SharedGrayGlyph";
+		l.drawText(2, 1, "AB", 0xffffff, 255, true, 255, 0, 0, 0, 3);
+		return l;
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer := services.Layer(value.ObjectRef().Object)
+	width := int(layer.deviceWidth())
+	y := face.Metrics().Ascent.Ceil()
+	for i, want := range [...]byte{255, 64, 64, 128} {
+		x := 2 + i/2*7 + i%2
+		fg := (y*width + x) * 4
+		shadow := ((y+3)*width + x) * 4
+		if got := [2]byte{layer.RGBA[fg], layer.RGBA[fg+3]}; got != [2]byte{255, want} {
+			t.Errorf("foreground at x=%d red/alpha = %v, want [255 %d]", x, got, want)
+		}
+		if got := [2]byte{layer.RGBA[shadow], layer.RGBA[shadow+3]}; got != [2]byte{0, want} {
+			t.Errorf("shadow at x=%d red/alpha = %v, want [0 %d]", x, got, want)
+		}
+	}
+}
+
 func TestNativeLayerDrawTextRGBColorIsOpaque(t *testing.T) {
 	services := DefaultServices()
 	if err := services.RegisterFontFace("RGBColor", basicfont.Face7x13); err != nil {

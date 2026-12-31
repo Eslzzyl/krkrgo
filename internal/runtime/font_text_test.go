@@ -304,6 +304,35 @@ func TestFontFaceStylesEmboldenAndObliqueGlyphs(t *testing.T) {
 	}
 }
 
+type sharedGrayGlyphFace struct {
+	FontFace
+	mask *image.Alpha
+}
+
+func newSharedGrayGlyphFace() *sharedGrayGlyphFace {
+	return &sharedGrayGlyphFace{FontFace: basicfont.Face7x13, mask: image.NewAlpha(image.Rect(0, 0, 2, 1))}
+}
+
+func (f *sharedGrayGlyphFace) Glyph(dot fixed.Point26_6, r rune) (image.Rectangle, image.Image, image.Point, fixed.Int26_6, bool) {
+	if r == 'A' {
+		f.mask.Pix[0], f.mask.Pix[1] = 255, 64
+	} else {
+		f.mask.Pix[0], f.mask.Pix[1] = 64, 128
+	}
+	x, y := dot.X.Round(), dot.Y.Round()
+	return image.Rect(x, y-1, x+2, y), f.mask, image.Point{}, fixed.I(7), true
+}
+
+func TestSyntheticBoldPreservesStrongerCoverage(t *testing.T) {
+	face := &styledFontFace{FontFace: newSharedGrayGlyphFace(), bold: true}
+	_, mask, p, _, _ := face.Glyph(fixed.P(0, 0), 'A')
+	for x, want := range [...]uint8{255, 255, 64} {
+		if got := glyphMaskCoverage(mask, p.Add(image.Pt(x, 0))); got != want {
+			t.Errorf("bold coverage at %d = %d, want %d", x, got, want)
+		}
+	}
+}
+
 func TestRasterizeTextRejectsMissingGlyph(t *testing.T) {
 	if _, err := RasterizeText(basicfont.Face7x13, "Ω", color.White); !errors.Is(err, ErrUnsupportedFont) {
 		t.Fatalf("missing glyph error = %v", err)

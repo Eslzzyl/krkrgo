@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"image"
-	"image/color"
 
 	"golang.org/x/image/math/fixed"
 )
@@ -35,16 +34,15 @@ func (f *styledFontFace) Glyph(dot fixed.Point26_6, r rune) (dr image.Rectangle,
 		if slant > 0 {
 			shift = (bounds.Dy() - 1 - y) / 4
 		}
-		for x := 0; x < bounds.Dx(); x++ {
-			a := color.AlphaModel.Convert(mask.At(bounds.Min.X+x, bounds.Min.Y+y)).(color.Alpha).A
-			if a == 0 {
-				continue
+		row := y*styled.Stride + shift
+		for x := range bounds.Dx() {
+			a := glyphMaskCoverage(mask, image.Pt(bounds.Min.X+x, bounds.Min.Y+y))
+			i := row + x
+			if a > styled.Pix[i] {
+				styled.Pix[i] = a
 			}
-			dx := x + shift
-			row := y * styled.Stride
-			styled.Pix[row+dx] = a
-			if f.bold && dx+1 < styled.Rect.Dx() && a > styled.Pix[row+dx+1] {
-				styled.Pix[row+dx+1] = a
+			if f.bold {
+				styled.Pix[i+1] = a
 			}
 		}
 	}

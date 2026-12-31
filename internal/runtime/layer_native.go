@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/eslzzyl/krkrgo/internal/tjs"
@@ -1962,21 +1963,33 @@ func (s *Services) layerDrawText(l *Layer, args []tjs.Value, budget *uint64) err
 			maxY = py
 		}
 	}
+	type textGlyph struct {
+		rect   image.Rectangle
+		offset int
+	}
+	var glyphs []textGlyph
+	var glyphPixels []byte
 	for lineIndex, line := range layout.Lines {
 		baselineY := int(y) + lineIndex*layout.LineHeight + metrics.Ascent
 		dot := fixed.P(int(x), baselineY)
 		if shadowLevel > 0 {
-			type textGlyph struct {
-				rect  image.Rectangle
-				mask  image.Image
-				maskp image.Point
-			}
-			glyphs := make([]textGlyph, 0, len(line.Text))
+			glyphs = glyphs[:0]
+			glyphPixels = glyphPixels[:0]
 			bounds := image.Rectangle{}
 			for _, r := range line.Text {
 				dr, mask, maskp, advance, ok := fontFace.Glyph(dot, r)
 				if ok && mask != nil && !dr.Empty() {
-					glyphs = append(glyphs, textGlyph{rect: dr, mask: mask, maskp: maskp})
+					// The face can reuse its mask on the next Glyph call.
+					offset := len(glyphPixels)
+					width, height := dr.Dx(), dr.Dy()
+					glyphPixels = slices.Grow(glyphPixels, width*height)[:offset+width*height]
+					for y := range height {
+						row := offset + y*width
+						for x := range width {
+							glyphPixels[row+x] = glyphMaskCoverage(mask, image.Pt(maskp.X+x, maskp.Y+y))
+						}
+					}
+					glyphs = append(glyphs, textGlyph{rect: dr, offset: offset})
 					bounds = bounds.Union(dr)
 				}
 				dot.X += advance
@@ -1996,22 +2009,19 @@ func (s *Services) layerDrawText(l *Layer, args []tjs.Value, budget *uint64) err
 				maskWidth, maskHeight := bounds.Dx(), bounds.Dy()
 				mask := make([]byte, maskWidth*maskHeight)
 				for _, glyph := range glyphs {
-					for gy := glyph.rect.Min.Y; gy < glyph.rect.Max.Y; gy++ {
-						for gx := glyph.rect.Min.X; gx < glyph.rect.Max.X; gx++ {
-							coverage := glyphMaskCoverage(glyph.mask, image.Point{
-								X: glyph.maskp.X + gx - glyph.rect.Min.X,
-								Y: glyph.maskp.Y + gy - glyph.rect.Min.Y,
-							})
+					width := glyph.rect.Dx()
+					for y := range glyph.rect.Dy() {
+						src := glyph.offset + y*width
+						dst := (glyph.rect.Min.Y+y-bounds.Min.Y)*maskWidth + glyph.rect.Min.X - bounds.Min.X
+						for x, coverage := range glyphPixels[src : src+width] {
 							if !antialias {
 								if coverage < 128 {
-									coverage = 0
-								} else {
-									coverage = 255
+									continue
 								}
+								coverage = 255
 							}
-							index := (gy-bounds.Min.Y)*maskWidth + gx - bounds.Min.X
-							if coverage > mask[index] {
-								mask[index] = coverage
+							if coverage > mask[dst+x] {
+								mask[dst+x] = coverage
 							}
 						}
 					}
@@ -2035,13 +2045,11 @@ func (s *Services) layerDrawText(l *Layer, args []tjs.Value, budget *uint64) err
 				}
 			}
 			for _, glyph := range glyphs {
-				for gy := glyph.rect.Min.Y; gy < glyph.rect.Max.Y; gy++ {
-					for gx := glyph.rect.Min.X; gx < glyph.rect.Max.X; gx++ {
-						coverage := glyphMaskCoverage(glyph.mask, image.Point{
-							X: glyph.maskp.X + gx - glyph.rect.Min.X,
-							Y: glyph.maskp.Y + gy - glyph.rect.Min.Y,
-						})
-						drawCoverage(int32(gx), int32(gy), coverage, fg, true)
+				width := glyph.rect.Dx()
+				for y := range glyph.rect.Dy() {
+					src := glyph.offset + y*width
+					for x, coverage := range glyphPixels[src : src+width] {
+						drawCoverage(int32(glyph.rect.Min.X+x), int32(glyph.rect.Min.Y+y), coverage, fg, true)
 					}
 				}
 			}
