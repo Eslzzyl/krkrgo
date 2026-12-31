@@ -2,11 +2,12 @@ package runtime
 
 import (
 	"fmt"
-	"github.com/eslzzyl/krkrgo/internal/tjs"
 	"log"
 	"math"
 	"os"
 	"time"
+
+	"github.com/eslzzyl/krkrgo/internal/tjs"
 )
 
 const defaultTimerActionName = "action"
@@ -29,7 +30,7 @@ func (s *Services) timerNative(vm *tjs.VM, context tjs.Value, operation string, 
 	if err != nil {
 		return tjs.VoidValue, err
 	}
- 
+
 	if operation == "@initialize" {
 		if vm == nil || vm.Objects == nil {
 			return tjs.VoidValue, fmt.Errorf("Timer.%s requires a VM", operation)
@@ -180,12 +181,16 @@ func (s *Services) timerAction(vm *tjs.VM, id tjs.ObjectID, budget *uint64) erro
 	if function.Kind() != tjs.KindObject || function.IsNull() {
 		return nil
 	}
+	event, err := newNativeActionEvent(vm, "onTimer", id)
+	if err != nil {
+		return err
+	}
 	profile := os.Getenv("KRKRGO_RENDER_STATS") != ""
 	callStarted := time.Time{}
 	if profile {
 		callStarted = time.Now()
 	}
-	_, err := vm.CallFunction(function, owner, nil, s, budget)
+	_, err = vm.CallFunction(function, owner, []tjs.Value{event}, s, budget)
 	if profile {
 		elapsed := time.Since(callStarted)
 		if !StallTraceEnabled() || elapsed >= StallTraceThreshold() {

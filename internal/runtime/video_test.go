@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"encoding/binary"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -273,6 +274,45 @@ func TestVideoLoopSegmentSeekAndPeriodOrdering(t *testing.T) {
 	}
 }
 
+func TestVideoSeekDiscardsQueuedAndMixedAudio(t *testing.T) {
+	video := testVideo(t)
+	mixer := NewAudioMixer()
+	mixer.AddVideo(video)
+	if err := video.Play(); err != nil {
+		t.Fatal(err)
+	}
+	add := func(samples ...float32) {
+		t.Helper()
+		if err := video.QueueAudio(VideoAudioBlock{Channels: 1, SampleRate: OutputRate, Samples: samples}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(0.8, 0.8, 0.8)
+	if got, err := mixer.Mix(1); err != nil || len(got) != 2 || got[0] != 0.8 {
+		t.Fatalf("initial PCM = %v, %v", got, err)
+	}
+	add(0.9, 0.9, 0.9)
+	if err := video.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := mixer.Mix(1); err != nil || len(got) != 2 || got[0] != 0 {
+		t.Fatalf("paused PCM = %v, %v", got, err)
+	}
+	if err := video.Seek(500); err != nil {
+		t.Fatal(err)
+	}
+	if err := video.SetRate(2); err != nil {
+		t.Fatal(err)
+	}
+	if err := video.Play(); err != nil {
+		t.Fatal(err)
+	}
+	add(0.1, 0.2, 0.3, 0.4)
+	if got, err := mixer.Mix(2); err != nil || len(got) != 4 || got[0] != 0.1 || got[2] != 0.3 {
+		t.Fatalf("PCM at 2x after seek = %v, %v; want new samples at indices 0 and 2", got, err)
+	}
+}
+
 func TestVideoOpenDegradesWithoutSidecar(t *testing.T) {
 	if _, err := ffmpeg.DefaultLoader(); err == nil {
 		t.Skip("FFmpeg sidecar is available")
@@ -302,6 +342,90 @@ func TestVideoFFmpegMPEGOpen(t *testing.T) {
 	frame, ok := v.CurrentFrame()
 	if !ok || frame.Width != 16 || frame.Height != 16 || len(frame.RGBA) != 16*16*4 {
 		t.Fatalf("MPEG frame = %+v ok=%t", frame, ok)
+	}
+}
+
+func TestVideoFFmpegDecodedTimeline(t *testing.T) {
+	path := os.Getenv("KRKRGO_VIDEO_CLOCK_FIXTURE")
+	if path == "" {
+		t.Skip("requires the synthetic 10 fps MPEG-TS clock fixture")
+	}
+	requireFFmpegSidecar(t)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	video := NewVideoOverlay()
+	defer video.Close()
+	if err := video.Open("clock.ts", data); err != nil {
+		t.Fatal(err)
+	}
+	source, _ := video.Source()
+	if source.FPS != 10 || !source.HasAudio || source.DurationMS < 1000 {
+		t.Fatalf("unexpected test stream: %+v", source)
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	frameAt := func(position uint64) VideoFrame {
+		t.Helper()
+		frame, ok := video.CurrentFrame()
+		if !ok || frame.PTSMS > position || position-frame.PTSMS >= 100 || video.Frame() != frame.Index {
+			t.Fatalf("position %d: frame %d at %d ms, current=%t", position, video.Frame(), frame.PTSMS, ok)
+		}
+		return frame
+	}
+	check(video.Play())
+	check(video.Advance(0))
+	check(video.Advance(740))
+	frameAt(740)
+	check(video.Seek(400))
+	frameAt(400)
+	check(video.SetSegmentLoop(2, 5))
+	video.Events()
+	check(video.Advance(940))
+	if video.Position() != 300 {
+		t.Fatalf("segment loop position = %d, want 300", video.Position())
+	}
+	frameAt(300)
+	if events := video.Events(); len(events) != 2 || events[0].Kind != "period" || events[0].Reason != 3 || events[1].Kind != "frame" {
+		t.Fatalf("segment loop events = %+v", events)
+	}
+	if pcm := video.AudioBlocks(); len(pcm) == 0 || pcm[0].StartMS < 300 {
+		t.Fatalf("segment loop retained PCM from the previous position, or produced none")
+	}
+	video.CancelSegmentLoop()
+	video.SetLoop(true)
+	check(video.Seek(source.DurationMS - 100))
+	video.Events()
+	check(video.Advance(1120))
+	if video.Position() != 80 {
+		t.Fatalf("whole loop position = %d, want 80", video.Position())
+	}
+	frameAt(80)
+	if events := video.Events(); len(events) != 2 || events[0].Kind != "period" || events[0].Reason != 0 || events[1].Kind != "frame" {
+		t.Fatalf("whole loop events = %+v", events)
+	}
+	video.SetLoop(false)
+	check(video.Pause())
+	check(video.Advance(1220))
+	if video.Position() != 80 {
+		t.Fatalf("paused position changed to %d", video.Position())
+	}
+	check(video.SetRate(2))
+	check(video.Play())
+	check(video.Advance(1320))
+	if video.Position() != 280 {
+		t.Fatalf("position at double speed = %d, want 280", video.Position())
+	}
+	frameAt(280)
+	video.Events()
+	check(video.Advance(1320 + source.DurationMS))
+	if events := video.Events(); len(events) != 2 || events[0].Kind != "frame" || events[1].Kind != "status" || events[1].Status != VideoStopped {
+		t.Fatalf("EOF events = %+v", events)
 	}
 }
 

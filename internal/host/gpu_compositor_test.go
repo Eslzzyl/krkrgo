@@ -1,11 +1,15 @@
 package host
 
 import (
+	"bytes"
+	"fmt"
 	"image"
+	"os"
 	"reflect"
 	"testing"
 
 	runtime "github.com/eslzzyl/krkrgo/internal/runtime"
+	"github.com/eslzzyl/krkrgo/internal/tjs"
 	"github.com/hajimehoshi/ebiten/v2"
 )
 
@@ -63,6 +67,126 @@ func TestGPUCompositorComposeCreatesNativeTarget(t *testing.T) {
 		t.Fatalf("composited target size = %v", got)
 	}
 }
+
+func TestGPUVideoOverlayPaths(t *testing.T) {
+	c, err := NewGPUCompositor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Deallocate()
+	for _, bounds := range []runtime.Rect{{Width: 7, Height: 3}, {Width: 1, Height: 1}, {X: -1, Y: -2, Width: 5, Height: 5}} {
+		services := videoOverlayScene(t, bounds)
+		plan, err := services.CaptureRenderPlan()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Compose(plan); err != nil {
+			t.Fatalf("compose overlay with bounds %+v: %v", bounds, err)
+		}
+	}
+}
+
+func videoOverlayScene(t *testing.T, bounds runtime.Rect) *runtime.Services {
+	t.Helper()
+	s := runtime.DefaultServices()
+	root := runtime.NewRootLayer(1, 6, 4)
+	if err := root.SetRGBA(6, 4, bytes.Repeat([]byte{20, 40, 80, 255}, 24)); err != nil {
+		t.Fatal(err)
+	}
+	s.SetRoot(root)
+	for i, rect := range []runtime.Rect{bounds, {X: 2, Y: 1, Width: 5, Height: 3}} {
+		video := runtime.NewVideoOverlay()
+		if err := video.SetSourceMetadata(runtime.VideoSource{Name: "video", Width: 2, Height: 2, FPS: 1, Frames: 1}); err != nil {
+			t.Fatal(err)
+		}
+		pixels := []byte{255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 0, 0}
+		if i == 1 {
+			pixels = []byte{255, 255, 255, 64, 0, 0, 0, 0, 255, 0, 255, 192, 0, 255, 255, 128}
+		}
+		if err := video.QueueFrame(runtime.VideoFrame{Width: 2, Height: 2, RGBA: pixels}); err != nil {
+			t.Fatal(err)
+		}
+		if err := video.Seek(0); err != nil {
+			t.Fatal(err)
+		}
+		if err := video.SetBounds(rect); err != nil {
+			t.Fatal(err)
+		}
+		if err := video.Play(); err != nil {
+			t.Fatal(err)
+		}
+		s.Videos[tjs.ObjectID(i+2)] = video
+	}
+	return s
+}
+
+func TestGPUVideoOverlayReadback(t *testing.T) {
+	if os.Getenv("KRKRGO_TEST_GPU_READBACK") == "" {
+		t.Skip("requires an Ebitengine window and graphics readback")
+	}
+	compositor, err := NewGPUCompositor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compositor.Deallocate()
+	game := &gpuReadbackTestGame{}
+	for _, bounds := range []runtime.Rect{
+		{Width: 7, Height: 3}, {Width: 1, Height: 1}, {X: -1, Y: -2, Width: 5, Height: 5}, {X: 3, Width: 2, Height: 2},
+	} {
+		s := videoOverlayScene(t, bounds)
+		plan, err := s.CaptureRenderPlan()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := s.CaptureFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		game.checks = append(game.checks, func() error {
+			result, err := compositor.Compose(plan)
+			if err != nil {
+				return err
+			}
+			pixels := make([]byte, len(want.RGBA))
+			result.ReadPixels(pixels)
+			for i, pixel := range pixels {
+				delta := int(pixel) - int(want.RGBA[i])
+				if delta < -2 || delta > 2 {
+					return fmt.Errorf("bounds %+v, pixel (%d,%d) channel %d: GPU=%d CPU=%d", bounds, i/4%6, i/24, i%4, pixel, want.RGBA[i])
+				}
+			}
+			return nil
+		})
+	}
+	ebiten.SetWindowSize(64, 48)
+	if err := ebiten.RunGame(game); err != nil {
+		t.Fatal(err)
+	}
+	if err := game.err; err != nil {
+		t.Fatal(err)
+	}
+}
+
+type gpuReadbackTestGame struct {
+	checks []func() error
+	err    error
+}
+
+func (g *gpuReadbackTestGame) Update() error {
+	if len(g.checks) == 0 {
+		return ebiten.Termination
+	}
+	return nil
+}
+func (g *gpuReadbackTestGame) Draw(*ebiten.Image) {
+	for _, check := range g.checks {
+		if g.err = check(); g.err != nil {
+			break
+		}
+	}
+	g.checks = nil
+}
+func (g *gpuReadbackTestGame) Layout(int, int) (int, int) { return 6, 4 }
 
 func TestGPUFrameReuseAndPartialUploads(t *testing.T) {
 	compositor, err := NewGPUCompositor()

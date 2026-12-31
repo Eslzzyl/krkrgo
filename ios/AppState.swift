@@ -8,6 +8,7 @@ enum Localization {
         case operationFailed = "operation_failed"
         case unknownError = "unknown_error"
         case actionOK = "action_ok"
+        case actionCancel = "action_cancel"
         case launcherStartLibrary = "launcher_start_library"
         case launcherDescription = "launcher_description"
         case actionOpening = "action_opening"
@@ -143,12 +144,12 @@ enum ProjectImporter {
 }
 
 final class GameHost: ObservableObject {
-    @Published private(set) var isActive = true
+    @Published private(set) var isActive = false
 
     private var storage: SecurityScopedStorage?
     private var viewController: KrkrgoEbitenViewController?
 
-    func open(_ project: ProjectEntry) throws {
+    static func prepare(_ project: ProjectEntry) throws -> SecurityScopedStorage {
         let nextStorage = try SecurityScopedStorage(bookmark: project.bookmark)
         try nextStorage.start()
         do {
@@ -156,6 +157,7 @@ final class GameHost: ObservableObject {
             guard KrkrgoOpenGameWithContentURI(
                 nextStorage.root.absoluteString,
                 nextStorage,
+                "",
                 &openError,
             ) else {
                 throw openError ?? CocoaError(.fileReadUnknown)
@@ -164,10 +166,12 @@ final class GameHost: ObservableObject {
             nextStorage.close()
             throw error
         }
-        closeStorage()
-        storage = nextStorage
-        isActive = true
-        KrkrgoResumeGame()
+        return nextStorage
+    }
+
+    func install(_ prepared: SecurityScopedStorage, active: Bool) {
+        storage = prepared
+        if active { resume() }
     }
 
     func attach(_ viewController: KrkrgoEbitenViewController) {
@@ -213,21 +217,21 @@ final class GameHost: ObservableObject {
     }
 
     func close() {
+        guard let storage else { return }
         isActive = false
         viewController?.suspendGame()
+        viewController = nil
         KrkrgoCloseGame()
-        closeStorage()
-    }
-
-    private func closeStorage() {
-        storage?.close()
-        storage = nil
+        storage.close()
+        self.storage = nil
     }
 
     deinit {
-        viewController?.suspendGame()
-        KrkrgoCloseGame()
-        closeStorage()
+        if let storage {
+            viewController?.suspendGame()
+            KrkrgoCloseGame()
+            storage.close()
+        }
     }
 }
 
@@ -235,11 +239,14 @@ final class AppState: ObservableObject {
     @Published var gameVisible = false
     @Published var isPickingFolder = false
     @Published var isImporting = false
-    @Published var isLaunching = false
+    @Published private(set) var launchingProjectID: UUID?
     @Published var errorMessage: String?
 
     let catalog = ProjectCatalog()
     let gameHost = GameHost()
+    private let launchQueue = DispatchQueue(label: "krkrgo.game-startup", qos: .userInitiated)
+    private var launchTicket: UUID?
+    private var foreground = UIApplication.shared.applicationState == .active
 
     func beginFolderSelection() {
         isPickingFolder = true
@@ -263,16 +270,38 @@ final class AppState: ObservableObject {
     }
 
     func launch(_ project: ProjectEntry) {
-        guard !isLaunching else { return }
-        isLaunching = true
-        do {
-            try gameHost.open(project)
-            gameVisible = true
-            OrientationController.setLandscape()
-        } catch {
-            errorMessage = error.localizedDescription
+        guard !gameVisible else { return }
+        let ticket = UUID()
+        launchTicket = ticket
+        launchingProjectID = project.id
+        launchQueue.async { [weak self] in
+            guard DispatchQueue.main.sync(execute: { self?.launchTicket == ticket }) else { return }
+            let result = Result { try GameHost.prepare(project) }
+            // Keep the acceptance and any discarded session cleanup ordered
+            // before the next job can install another Go session.
+            let accepted = DispatchQueue.main.sync {
+                guard let self, self.launchTicket == ticket else { return false }
+                self.cancelLaunch()
+                switch result {
+                case .success(let storage):
+                    self.gameHost.install(storage, active: self.foreground)
+                    self.gameVisible = true
+                    OrientationController.setLandscape()
+                case .failure(let error):
+                    self.errorMessage = error.localizedDescription
+                }
+                return true
+            }
+            if !accepted, case .success(let storage) = result {
+                KrkrgoCloseGame()
+                storage.close()
+            }
         }
-        isLaunching = false
+    }
+
+    func cancelLaunch() {
+        launchTicket = nil
+        launchingProjectID = nil
     }
 
     func closeGame() {
@@ -289,12 +318,15 @@ final class AppState: ObservableObject {
     }
 
     func applicationDidBecomeActive() {
+        foreground = true
+        pollGameExit()
         if gameVisible {
             gameHost.resume()
         }
     }
 
     func applicationWillResignActive() {
+        foreground = false
         if gameVisible {
             gameHost.pause()
         }

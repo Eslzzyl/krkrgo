@@ -21,6 +21,8 @@ type videoTickSnapshot struct {
 	segment    [2]int64
 	period     int64
 	generation uint64
+	audioEpoch uint64
+	audioTail  bool
 	looping    bool
 	rate       float64
 	volume     int32
@@ -46,6 +48,8 @@ func snapshotVideo(video *VideoOverlay) videoTickSnapshot {
 	state.segment = video.segment
 	state.period = video.period
 	state.generation = video.generation
+	state.audioEpoch = video.audioEpoch
+	state.audioTail = video.audioTail
 	state.looping = video.looping
 	state.rate = video.rate
 	state.volume = video.volume
@@ -93,6 +97,8 @@ func restoreVideoSnapshot(state videoTickSnapshot) {
 	video.segment = state.segment
 	video.period = state.period
 	video.generation = state.generation
+	video.audioEpoch = state.audioEpoch
+	video.audioTail = state.audioTail
 	video.looping = state.looping
 	video.rate = state.rate
 	video.volume = state.volume

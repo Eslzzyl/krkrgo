@@ -55,7 +55,7 @@ go run ./cmd/krkrgo-tool replay \
   --output result.json
 ```
 
-Replay mode does not open an Ebitengine window. Its default tick step is 16 ms; `--step-ms`, `--advance-ms`, and `--budget` control deterministic verification runs. `--memprofile` writes an in-use heap profile, and `--stats` writes exact runtime memory statistics after a forced collection.
+Replay mode does not open an Ebitengine window. Its default tick step is 16 ms; `--step-ms`, `--advance-ms`, and `--budget` control deterministic verification runs. `--metrics FILE` writes a separate headless performance report; see the [reproducible baseline](docs/development/performance-headless.md#通用回放基线). `--memprofile` writes an in-use heap profile, and `--stats` writes exact runtime memory statistics after a forced collection.
 
 ## Development
 

@@ -79,8 +79,11 @@ type Decoder struct {
 	eof            bool
 	drained        bool
 	closed         bool
+	startTimeUS    int64
 	frameSeq       uint64
 	audioPos       uint64
+	audioFloorMS   uint64
+	seekPreroll    bool
 	pending        []Frame
 	audioOut       []AudioBlock
 	last           *Frame
@@ -167,6 +170,9 @@ func (d *Decoder) discover() error {
 	format := (*avFormatContextABI)(unsafe.Pointer(d.format))
 	if format.StreamCount == 0 || format.Streams == 0 || format.StreamCount > 64 {
 		return fmt.Errorf("%w: invalid stream count %d", ErrMalformed, format.StreamCount)
+	}
+	if format.StartTime != avNoPTSValue {
+		d.startTimeUS = format.StartTime
 	}
 	var durationMS uint64
 	if format.Duration > 0 {
@@ -354,16 +360,26 @@ func (d *Decoder) DecodeUntil(targetMS uint64) (*Frame, []AudioBlock, error) {
 	if d.closed {
 		return nil, nil, ErrClosed
 	}
+	changed := false
 	for {
-		frame := d.promote(targetMS)
-		if frame != nil {
-			return frame, d.takeAudio(), nil
-		}
-		if d.last != nil && len(d.pending) > 0 {
-			frame := *d.last
-			return &frame, d.takeAudio(), nil
-		}
-		if d.eof {
+		changed = d.promote(targetMS) || changed
+		if d.eof || len(d.pending) != 0 {
+			if d.seekPreroll {
+				d.seekPreroll = false
+				if d.last == nil {
+					// Some timestamp seeks (notably MPEG-TS) land between
+					// keyframes. Decode from the start when the resulting
+					// first frame is already beyond the requested time.
+					if err := d.rewindForPreroll(); err != nil {
+						return nil, d.takeAudio(), err
+					}
+					continue
+				}
+			}
+			if d.last != nil && (changed || !d.eof || len(d.pending) != 0) {
+				frame := *d.last
+				return &frame, d.takeAudio(), nil
+			}
 			return nil, d.takeAudio(), nil
 		}
 		if err := d.readPacket(); err != nil {
@@ -372,23 +388,35 @@ func (d *Decoder) DecodeUntil(targetMS uint64) (*Frame, []AudioBlock, error) {
 	}
 }
 
-func (d *Decoder) promote(targetMS uint64) *Frame {
-	if len(d.pending) == 0 {
-		return nil
-	}
-	best := -1
-	for i := range d.pending {
-		if d.pending[i].PTSMS <= targetMS {
-			best = i
+func (d *Decoder) promote(targetMS uint64) bool {
+	var best Frame
+	found := false
+	future := d.pending[:0]
+	for _, frame := range d.pending {
+		if frame.PTSMS > targetMS {
+			future = append(future, frame)
+		} else if (!found || frame.PTSMS >= best.PTSMS) && (d.last == nil || frame.PTSMS >= d.last.PTSMS) {
+			best, found = frame, true
 		}
 	}
-	if best < 0 {
-		return nil
+	clear(d.pending[len(future):])
+	d.pending = future
+	if found {
+		if d.last == nil {
+			d.last = &best
+		} else {
+			*d.last = best
+		}
 	}
-	frame := d.pending[best]
-	d.pending = append(d.pending[:0], d.pending[best+1:]...)
-	d.last = &frame
-	return &frame
+	return found
+}
+
+func (d *Decoder) presentationMS(pts int64, timeBase avRational) uint64 {
+	if pts == avNoPTSValue || timeBase.Num <= 0 || timeBase.Den <= 0 {
+		return 0
+	}
+	us := float64(pts)*float64(timeBase.Num)*1e6/float64(timeBase.Den) - float64(d.startTimeUS)
+	return uint64(max(0, math.Round(us/1000)))
 }
 
 func (d *Decoder) takeAudio() []AudioBlock {
@@ -588,9 +616,25 @@ func (d *Decoder) Seek(positionMS uint64) error {
 	if positionMS > d.metadata.DurationMS {
 		positionMS = d.metadata.DurationMS
 	}
-	if ret := d.api.avSeekFrame(d.format, -1, int64(positionMS)*1000, avSeekBackward); ret < 0 {
+	if ret := d.api.avSeekFrame(d.format, -1, d.startTimeUS+int64(positionMS)*1000, avSeekBackward); ret < 0 {
 		return fmt.Errorf("%w: av_seek_frame returned %d", ErrMalformed, ret)
 	}
+	d.resetAfterSeek(positionMS, positionMS)
+	d.seekPreroll = d.video != nil
+	return nil
+}
+
+func (d *Decoder) rewindForPreroll() error {
+	if ret := d.api.avSeekFrame(d.format, -1, 0, avSeekByte); ret < 0 {
+		if ret := d.api.avSeekFrame(d.format, -1, d.startTimeUS, avSeekBackward); ret < 0 {
+			return fmt.Errorf("%w: rewind for seek preroll returned %d", ErrMalformed, ret)
+		}
+	}
+	d.resetAfterSeek(0, d.audioFloorMS)
+	return nil
+}
+
+func (d *Decoder) resetAfterSeek(decodeStartMS, audioFloorMS uint64) {
 	if d.video != nil {
 		d.api.avcodecFlushBuffers(d.video.context)
 		d.api.avFrameUnref(d.video.frame)
@@ -605,9 +649,9 @@ func (d *Decoder) Seek(positionMS uint64) error {
 	d.last = nil
 	d.eof = false
 	d.drained = false
-	d.frameSeq = 0
-	d.audioPos = positionMS
-	return nil
+	d.frameSeq = uint64(math.Round(float64(decodeStartMS) * d.metadata.FPS / 1000))
+	d.audioPos = decodeStartMS
+	d.audioFloorMS = audioFloorMS
 }
 
 func (d *Decoder) close() error {

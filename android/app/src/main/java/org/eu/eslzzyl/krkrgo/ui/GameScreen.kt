@@ -11,6 +11,8 @@ import org.eu.eslzzyl.krkrgo.mobile.krkrgo.EbitenView
 fun GameScreen() {
     AndroidView(
         modifier = Modifier.fillMaxSize(),
+        onReset = null,
+        onRelease = { view -> view.clearFocus() },
         factory = { context ->
             EbitenView(context).apply {
                 isFocusable = true

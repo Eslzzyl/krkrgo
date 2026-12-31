@@ -197,7 +197,7 @@ ResumeGame()
 CloseGame()
 ```
 
-The native host forwards Activity or scene lifecycle events to the Go host. The launcher observes game completion through an in-process callback and returns to its launcher screen.
+The native host forwards Activity or scene lifecycle events to the Go host. Both launchers observe `GameExitRequested`, release the game session and audio, and return to the library. iOS prepares the project and runs its startup script on a serial background queue. Canceling or choosing another project discards the outdated result and closes its security scope.
 
 The runtime core and game logic are shared with desktop. The mobile entry point, native view binding, lifecycle forwarding, and file access adapter are mobile-specific.
 
@@ -208,7 +208,9 @@ The launcher imports or opens projects through the platform file picker:
 - Android receives a Storage Access Framework URI.
 - iOS receives a security-scoped document URL.
 
-Android keeps the selected Storage Access Framework tree URI in the catalog. iOS keeps a security-scoped bookmark for the selected document tree. Both mobile launchers provide the Go runtime with random-access project operations and write saves below the selected project's `savedata/` directory.
+Android keeps the selected Storage Access Framework tree URI and persists the read and write access returned by the picker. Projects opened with read access use an app-private per-project save directory. A writable tree uses its `savedata/` directory unless the project already has an app-private save directory. Re-select the folder to restore revoked access without changing the project's catalog ID.
+
+On iOS, a security-scoped bookmark grants access to the project tree and its `savedata/` directory. The host coordinates atomic file replacement with the storage provider. Both platforms expose random-access project reads to Go.
 
 #### Mobile process choice
 

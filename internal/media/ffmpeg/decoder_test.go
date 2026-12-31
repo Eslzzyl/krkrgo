@@ -65,6 +65,58 @@ func TestDecodePacketRetriesWhenSendReturnsAgain(t *testing.T) {
 	runtime.KeepAlive(sample)
 }
 
+func TestDecodeUntilChoosesNewestDueFrameAndKeepsFutureFrames(t *testing.T) {
+	decoder := &Decoder{eof: true, pending: []Frame{
+		{Index: 4, PTSMS: 220}, {Index: 2, PTSMS: 120}, {Index: 5, PTSMS: 310}, {Index: 1, PTSMS: 80},
+	}}
+	for _, test := range []struct{ at, want uint64 }{{40, 0}, {160, 2}, {190, 2}, {309, 4}, {310, 5}, {320, 0}} {
+		frame, _, err := decoder.DecodeUntil(test.at)
+		var got uint64
+		if frame != nil {
+			got = frame.Index
+		}
+		if err != nil || got != test.want || (test.want == 0 && frame != nil) {
+			t.Fatalf("frame at %d ms = %+v, %v; want index %d", test.at, frame, err, test.want)
+		}
+	}
+}
+
+func TestSeekUsesFormatStartAndDiscardsOldDecodeState(t *testing.T) {
+	decoder, state, frame, sample := newFakeAudioDecoder()
+	decoder.metadata.DurationMS = 800
+	decoder.startTimeUS = 1_200_000
+	decoder.packet = 1
+	decoder.pending = []Frame{{PTSMS: 600}}
+	decoder.last = &Frame{PTSMS: 580}
+	decoder.audioOut = []AudioBlock{{StartMS: 590}}
+	decoder.eof, decoder.drained = true, true
+	decoder.api.avSeekFrame = func(_ uintptr, stream int32, target int64, flags int32) int32 {
+		if stream != -1 || target != 1_202_000 || flags != avSeekBackward {
+			t.Fatalf("seek arguments = %d, %d, %d", stream, target, flags)
+		}
+		return 0
+	}
+	decoder.api.avcodecFlushBuffers = func(uintptr) {}
+	decoder.api.avPacketUnref = func(uintptr) {}
+	if err := decoder.Seek(2); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoder.pending) != 0 || decoder.last != nil || len(decoder.audioOut) != 0 || decoder.eof || decoder.drained {
+		t.Fatalf("seek retained stale state: pending=%v last=%v audio=%v eof=%v drained=%v", decoder.pending, decoder.last, decoder.audioOut, decoder.eof, decoder.drained)
+	}
+	pcm := []float32{0.1, 0.2, 0.3, 0.4}
+	frame.SampleRate, frame.SampleCount = 1000, int32(len(pcm))
+	frame.Data[0] = uintptr(unsafe.Pointer(&pcm[0]))
+	frame.PTS, frame.TimeBase = 1201, avRational{Num: 1, Den: 1000}
+	block, err := decoder.convertAudio(state)
+	if err != nil || block == nil || block.StartMS != 2 || len(block.Samples) != 3 || block.Samples[0] != 0.2 {
+		t.Fatalf("seek audio = %+v, %v; want samples starting at the seek target", block, err)
+	}
+	runtime.KeepAlive(pcm)
+	runtime.KeepAlive(frame)
+	runtime.KeepAlive(sample)
+}
+
 func TestDecodeUntilReplaysLastFrameWithSharedBacking(t *testing.T) {
 	shared := make([]byte, 16)
 	decoder := &Decoder{}

@@ -1,6 +1,7 @@
 "operation_failed" = "Operation failed";
 "unknown_error" = "Unknown error";
 "action_ok" = "OK";
+"action_cancel" = "Cancel";
 "launcher_start_library" = "Start your library";
 "launcher_description" = "Choose a project folder to launch your games from krkrgo.";
 "action_opening" = "Opening…";

@@ -8,6 +8,19 @@
 
 Ebitengine 的窗口 Present、swap chain、VSync、GPU 队列和显示刷新不在这些结果中。交互显示仍需要独立的实窗测量。
 
+## 通用回放基线
+
+内置场景使用 1280×720 不透明底图和两个局部 Alpha 图层。前 320 ms 保持静态，随后由 Timer 移动其中一个图层。项目和输入随仓库提供，可在支持 Go 的桌面环境运行，无需实窗、外部素材或移动设备。
+
+```sh
+go run ./cmd/krkrgo-tool replay --project cmd/krkrgo-tool/testdata/performance-baseline --input cmd/krkrgo-tool/testdata/performance-baseline/replay.json --save-dir temp/baseline-saves --step-ms 16 --budget 1048576 --output temp/baseline-replay.json --metrics temp/baseline-metrics.json
+```
+
+- `--metrics` 输出独立 JSON。`open_project_ns` 和 `startup_ns` 分别记录项目打开与脚本启动；`first_frame_ns` 记录首次 tick、捕获和摘要。后续帧报告 P50/P95/P99 和最大值：`tick` 包含脚本与混音推进，`capture` 是 CPU 画面捕获，`frame` 还包含画面和音频摘要计算。`--advance-ms` 的末尾单步单独记录。
+- `allocated_bytes`、`allocations` 和 GC 统计覆盖回放阶段；`peak_sampled_heap_bytes` 是回放起止及各帧完成时采样的 Go 堆峰值。它与操作系统 RSS 采用不同的计量范围。
+- 比较同一机器上的版本时，固定项目、输入、步长、指令预算、进程环境和构建参数；每个版本用新进程运行三次，记录三次结果的中位数，并核对帧摘要和检查点一致。换用其他项目或回放输入可沿用同一命令。
+- GPU 上传、真实显示时序和设备音频由独立的实窗测量覆盖，见[窗口统计](performance.md#instrumentation)。
+
 ## 渲染路径说明
 
 无头 replay 与交互 GPU 呈现使用两条运行路径：

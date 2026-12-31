@@ -126,6 +126,8 @@ type VideoOverlay struct {
 	segment        [2]int64
 	period         int64
 	generation     uint64
+	audioEpoch     uint64
+	audioTail      bool
 	events         []VideoEvent
 	frameQueue     []VideoFrame
 	audioQueue     []VideoAudioBlock
@@ -190,7 +192,7 @@ func (v *VideoOverlay) Frame() uint64 {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.frameAtLocked()
+	return v.displayFrameLocked()
 }
 func (v *VideoOverlay) Bounds() Rect {
 	if v == nil {
@@ -327,6 +329,16 @@ func (v *VideoOverlay) failOpen(name string, err error) error {
 	return nil
 }
 
+func (v *VideoOverlay) displayFrameLocked() uint64 {
+	if v.ffmpeg == nil {
+		return v.frameAtLocked()
+	}
+	if v.current == nil {
+		return 0
+	}
+	return v.current.Index
+}
+
 func (v *VideoOverlay) frameAtLocked() uint64 {
 	if v.source == nil || v.source.Frames == 0 || v.source.FPS <= 0 {
 		return 0
@@ -378,17 +390,11 @@ func (v *VideoOverlay) Open(name string, data []byte) error {
 	}
 	meta := videoSourceFromFFmpeg(decoder.Metadata())
 	initial, audio, err := decoder.DecodeUntil(0)
-	if err != nil || initial == nil {
+	if err != nil {
 		_ = decoder.Close()
-		if err == nil {
-			err = ErrVideoUnsupported
-		}
 		return videoErr(name, err)
 	}
-	if err := v.installSource(name, meta, nil, decoder, &VideoFrame{
-		Index: initial.Index, Width: initial.Width, Height: initial.Height,
-		PTSMS: initial.PTSMS, RGBA: initial.RGBA,
-	}); err != nil {
+	if err := v.installSource(name, meta, nil, decoder, decodedVideoFrame(initial)); err != nil {
 		_ = decoder.Close()
 		return err
 	}
@@ -441,6 +447,13 @@ func validateAMVFrame(source *VideoSource, frame *VideoFrame) error {
 	return nil
 }
 
+func decodedVideoFrame(frame *ffmpeg.Frame) *VideoFrame {
+	if frame == nil {
+		return nil
+	}
+	return &VideoFrame{Index: frame.Index, Width: frame.Width, Height: frame.Height, PTSMS: frame.PTSMS, RGBA: frame.RGBA}
+}
+
 func videoSourceFromFFmpeg(meta ffmpeg.Metadata) VideoSource {
 	return VideoSource{
 		Name: meta.Name, Format: meta.Format, Width: meta.Width, Height: meta.Height,
@@ -471,7 +484,7 @@ func (v *VideoOverlay) appendFFmpegAudioLocked(blocks []ffmpeg.AudioBlock) error
 		}
 		v.audioQueue = append(v.audioQueue, VideoAudioBlock{
 			StartMS: block.StartMS, SampleRate: block.SampleRate, Channels: block.Channels,
-			Samples: append([]float32(nil), block.Samples...),
+			Samples: block.Samples,
 		})
 	}
 	return nil
@@ -497,7 +510,7 @@ func (v *VideoOverlay) installSource(name string, meta VideoSource, movie *asset
 	v.positionMS = 0
 	v.clockSet = false
 	v.frameQueue = nil
-	v.audioQueue = nil
+	v.resetAudioLocked()
 	v.current = initial
 	v.framePublished = false
 	v.sidecarSkipped = false
@@ -540,8 +553,7 @@ func (v *VideoOverlay) renderOverlaySnapshot() (VideoFrame, Rect, bool) {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if !v.visible || (v.mode != 0 && v.mode != 2) || v.status != VideoPlaying ||
-		v.current == nil || v.bounds.Width <= 0 || v.bounds.Height <= 0 {
+	if !v.visible || (v.mode != 0 && v.mode != 2) || v.current == nil || v.bounds.Width <= 0 || v.bounds.Height <= 0 {
 		return VideoFrame{}, Rect{}, false
 	}
 	return *v.current, v.bounds, true
@@ -563,7 +575,7 @@ func (v *VideoOverlay) Close() {
 	v.current = nil
 	v.framePublished = false
 	v.frameQueue = nil
-	v.audioQueue = nil
+	v.resetAudioLocked()
 	v.positionMS = 0
 	v.clockSet = false
 	v.events = v.events[:0]
@@ -584,6 +596,7 @@ func (v *VideoOverlay) transport(s VideoStatus) error {
 		}
 		return ErrVideoNoSource
 	}
+	v.audioTail = false
 	v.setStatusLocked(s)
 	return nil
 }
@@ -617,15 +630,29 @@ func (v *VideoOverlay) Seek(positionMS uint64) error {
 	if positionMS > v.source.DurationMS {
 		positionMS = v.source.DurationMS
 	}
+	return v.seekLocked(float64(positionMS))
+}
+
+func (v *VideoOverlay) seekLocked(positionMS float64) error {
 	if v.ffmpeg != nil {
-		if err := v.ffmpeg.Seek(positionMS); err != nil {
+		if err := v.ffmpeg.Seek(uint64(math.Round(positionMS))); err != nil {
 			return videoErr(v.source.Name, err)
 		}
 	}
-	v.positionMS = float64(positionMS)
+	v.positionMS = positionMS
 	v.current = nil
+	v.framePublished = false
+	v.resetAudioLocked()
 	return v.presentLocked()
 }
+
+func (v *VideoOverlay) resetAudioLocked() {
+	clear(v.audioQueue)
+	v.audioQueue = v.audioQueue[:0]
+	v.audioEpoch++
+	v.audioTail = false
+}
+
 func (v *VideoOverlay) SetFrame(frame uint64) error {
 	if err := v.ensure(); err != nil {
 		return err
@@ -638,14 +665,7 @@ func (v *VideoOverlay) SetFrame(frame uint64) error {
 	if frame >= v.source.Frames {
 		frame = v.source.Frames - 1
 	}
-	v.positionMS = float64(frame) * 1000 / v.source.FPS
-	if v.ffmpeg != nil {
-		if err := v.ffmpeg.Seek(uint64(v.positionMS)); err != nil {
-			return videoErr(v.source.Name, err)
-		}
-	}
-	v.current = nil
-	return v.presentLocked()
+	return v.seekLocked(float64(frame) * 1000 / v.source.FPS)
 }
 func (v *VideoOverlay) SetRate(rate float64) error {
 	if !isFinite(rate) || rate <= 0 || rate > 16 {
@@ -931,7 +951,7 @@ func (v *VideoOverlay) presentLocked() error {
 	shouldPresent := false
 	if v.ffmpeg != nil {
 		// A held frame may still deliver new audio.
-		frame, audio, err := v.ffmpeg.DecodeUntil(uint64(v.positionMS))
+		frame, audio, err := v.ffmpeg.DecodeUntil(uint64(math.Round(v.positionMS)))
 		if err != nil {
 			return videoErr(v.source.Name, err)
 		}
@@ -941,10 +961,10 @@ func (v *VideoOverlay) presentLocked() error {
 		if frame != nil {
 			if v.current != nil && v.current.Width == frame.Width && v.current.Height == frame.Height &&
 				imagePixelsAlias(v.current.RGBA, frame.RGBA) {
-				v.current.Index = idx
+				v.current.Index = frame.Index
 				v.current.PTSMS = frame.PTSMS
 			} else {
-				v.current = &VideoFrame{Index: idx, Width: frame.Width, Height: frame.Height, PTSMS: frame.PTSMS, RGBA: frame.RGBA}
+				v.current = decodedVideoFrame(frame)
 				v.framePublished = false
 			}
 		}
@@ -1031,8 +1051,8 @@ func (v *VideoOverlay) Advance(timeMS uint64) error {
 	if v.status != VideoPlaying || v.source == nil {
 		return nil
 	}
-	old := v.frameAtLocked()
-	v.positionMS += delta
+	old := v.displayFrameLocked()
+	position := v.positionMS + delta
 	duration := float64(v.source.DurationMS)
 	if duration <= 0 {
 		return nil
@@ -1041,21 +1061,29 @@ func (v *VideoOverlay) Advance(timeMS uint64) error {
 	if v.segment[1] > 0 && v.source.FPS > 0 {
 		start := float64(max64(v.segment[0], 0)) * 1000 / v.source.FPS
 		end := float64(v.segment[1]) * 1000 / v.source.FPS
-		if end > start && v.positionMS >= end {
-			v.positionMS = start + math.Mod(v.positionMS-end, end-start)
+		if end > start && position >= end {
+			position = start + math.Mod(position-end, end-start)
 			periodReason = 3
 		}
-	} else if v.positionMS >= duration && v.looping {
-		v.positionMS = math.Mod(v.positionMS, duration)
+	} else if position >= duration && v.looping {
+		position = math.Mod(position, duration)
 		periodReason = 0
 	}
-	ended := v.positionMS >= duration
-	now := v.frameAtLocked()
-	if now != old || (v.amv != nil && (v.current == nil || v.current.Index != now)) || v.ffmpeg != nil {
-		if err := v.presentLocked(); err != nil {
+	ended := position >= duration
+	if periodReason >= 0 {
+		if err := v.seekLocked(position); err != nil {
 			return err
 		}
+	} else {
+		v.positionMS = position
+		nominal := v.frameAtLocked()
+		if nominal != old || (v.amv != nil && (v.current == nil || v.current.Index != nominal)) || v.ffmpeg != nil {
+			if err := v.presentLocked(); err != nil {
+				return err
+			}
+		}
 	}
+	now := v.displayFrameLocked()
 	if periodReason >= 0 {
 		v.emitLocked(VideoEvent{Generation: v.generation, Kind: "period", Reason: periodReason})
 	}
@@ -1067,6 +1095,7 @@ func (v *VideoOverlay) Advance(timeMS uint64) error {
 		v.emitLocked(VideoEvent{Generation: v.generation, Kind: "period", Reason: 1})
 	}
 	if ended {
+		v.audioTail = v.ffmpeg != nil
 		v.setStatusLocked(VideoStopped)
 	}
 	return nil

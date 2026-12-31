@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/eslzzyl/krkrgo/internal/runtime"
 	"github.com/eslzzyl/krkrgo/internal/tjs"
@@ -504,7 +505,11 @@ func (r *Replay) Validate(session *runtime.Session, end ...uint64) error {
 	return nil
 }
 
-func (r *Replay) Run(session *runtime.Session, stepMS uint64, roots ...[]tjs.Value) (ReplayResult, error) {
+func (r *Replay) Run(session *runtime.Session, stepMS uint64, _ ...[]tjs.Value) (ReplayResult, error) {
+	return r.run(session, stepMS, nil)
+}
+
+func (r *Replay) run(session *runtime.Session, stepMS uint64, meter *replayMeter) (ReplayResult, error) {
 	var result ReplayResult
 	if err := r.Validate(session); err != nil {
 		return result, err
@@ -513,26 +518,40 @@ func (r *Replay) Run(session *runtime.Session, stepMS uint64, roots ...[]tjs.Val
 		return result, errors.New("replay step must be positive")
 	}
 	result.FinalTimeMS = session.Services.TimeMS
-	var gcRoots []tjs.Value
-	if len(roots) != 0 {
-		gcRoots = roots[0]
+	var tickStarted time.Time
+	tick := func(at uint64) error {
+		if meter != nil {
+			tickStarted = time.Now()
+		}
+		return session.Tick(at)
 	}
 	record := func(at uint64) error {
+		var captureStarted time.Time
+		var captureTime time.Duration
+		if meter != nil {
+			captureStarted = time.Now()
+		}
 		frame, err := session.CaptureFrameBorrowed()
 		if err != nil {
 			return fmt.Errorf("capture frame at %d ms: %w", at, err)
+		}
+		if meter != nil {
+			captureTime = time.Since(captureStarted)
 		}
 		result.Frames = append(result.Frames, summarizeFrame(at, frame))
 		audio := session.TakeAudio()
 		if len(audio) != 0 {
 			result.Audio = append(result.Audio, summarizeAudio(at, audio))
 		}
+		if meter != nil {
+			meter.record(captureStarted.Sub(tickStarted), captureTime, time.Since(tickStarted))
+		}
 		return nil
 	}
 	current := session.Services.TimeMS
 	requested := current
 	messageStart := replayMessageCount(session)
-	if err := session.Tick(requested); err != nil {
+	if err := tick(requested); err != nil {
 		context := fmt.Sprintf("replay initial tick from %d ms to %d ms", current, requested)
 		return result, newReplayError(session, context, err, messageStart)
 	}
@@ -549,7 +568,7 @@ func (r *Replay) Run(session *runtime.Session, stepMS uint64, roots ...[]tjs.Val
 			messageStart := replayMessageCount(session)
 			current := session.Services.TimeMS
 			context := fmt.Sprintf("replay action %d at %d ms: tick from %d ms to %d ms", i, entry.AtMS, current, next)
-			if err := session.Tick(next); err != nil {
+			if err := tick(next); err != nil {
 				return result, newReplayError(session, context, err, messageStart)
 			}
 			result.FinalTimeMS = session.Services.TimeMS
@@ -562,7 +581,6 @@ func (r *Replay) Run(session *runtime.Session, stepMS uint64, roots ...[]tjs.Val
 			context := fmt.Sprintf("replay action %d at %d ms", i, entry.AtMS)
 			return result, newReplayError(session, context, err, messageStart)
 		}
-		_ = gcRoots // retained for API parity; runtime GC is host-owned between ticks.
 	}
 	result.FinalTimeMS = session.Services.TimeMS
 	return result, nil

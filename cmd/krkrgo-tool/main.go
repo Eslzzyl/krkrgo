@@ -12,6 +12,7 @@ import (
 	"runtime/pprof"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/eslzzyl/krkrgo/internal/assets"
 	"github.com/eslzzyl/krkrgo/internal/core"
@@ -163,6 +164,7 @@ func runReplay(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	budget := fs.Uint64("budget", 1<<20, "session instruction budget")
 	memProfile := fs.String("memprofile", "", "write an in-use heap profile after the replay")
 	statsPath := fs.String("stats", "", "write exact runtime memory statistics after the replay")
+	metricsPath := fs.String("metrics", "", "write headless performance metrics to a separate JSON file")
 	var gameArgs []string
 	fs.Func("game-arg", "pass a command-line option to the game's System.getArgument", func(value string) error {
 		gameArgs = append(gameArgs, value)
@@ -182,25 +184,37 @@ func runReplay(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	if *metricsPath != "" {
+		if err := validateReplayMetricsPath(*metricsPath, *inputPath, *outputPath, *memProfile, *statsPath); err != nil {
+			return err
+		}
+	}
 	var input io.Reader = stdin
-	var inputFile *os.File
 	if *inputPath != "" && *inputPath != "-" {
 		f, err := os.Open(*inputPath)
 		if err != nil {
 			return fmt.Errorf("open replay input: %w", err)
 		}
 		defer f.Close()
-		input, inputFile = f, f
+		input = f
 	}
-	_ = inputFile
 	replay, err := host.ReadReplay(input)
 	if err != nil {
 		return err
 	}
 
+	var report replayMetricsReport
+	var stageStarted time.Time
+	if *metricsPath != "" {
+		report = newReplayMetricsReport(*project, *stepMS, *advanceMS, *budget)
+		stageStarted = time.Now()
+	}
 	session, err := runtime.OpenSession(*project, *saveDir, *budget)
 	if err != nil {
 		return fmt.Errorf("open project: %w", err)
+	}
+	if *metricsPath != "" {
+		report.OpenProjectNS = time.Since(stageStarted)
 	}
 	defer session.Close()
 	session.Services.SetArguments(gameArguments)
@@ -226,10 +240,19 @@ func runReplay(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 	startupMessageStart := len(session.Services.Messages)
+	if *metricsPath != "" {
+		stageStarted = time.Now()
+	}
 	if _, err := session.Startup(); err != nil {
 		return host.WrapReplayError(session, "startup", err, startupMessageStart)
 	}
-	result, err := replay.Run(session, *stepMS)
+	var result host.ReplayResult
+	if *metricsPath == "" {
+		result, err = replay.Run(session, *stepMS)
+	} else {
+		report.StartupNS = time.Since(stageStarted)
+		result, report.Replay, err = replay.RunMeasured(session, *stepMS)
+	}
 	if err != nil {
 		if writeErr := writeReplayResult(*outputPath, stdout, result); writeErr != nil {
 			return errors.Join(err, writeErr)
@@ -239,6 +262,9 @@ func runReplay(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if *advanceMS != 0 {
 		current := session.Services.TimeMS
 		messageStart := len(session.Services.Messages)
+		if *metricsPath != "" {
+			stageStarted = time.Now()
+		}
 		if err := session.Tick(*advanceMS); err != nil {
 			context := fmt.Sprintf("advance from %d ms to %d ms", current, *advanceMS)
 			replayErr := host.WrapReplayError(session, context, err, messageStart)
@@ -248,8 +274,17 @@ func runReplay(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return replayErr
 		}
 		result.FinalTimeMS = session.Services.TimeMS
+		if *metricsPath != "" {
+			report.AdvanceTickNS = time.Since(stageStarted)
+		}
 	}
-	return writeReplayResult(*outputPath, stdout, result)
+	if err := writeReplayResult(*outputPath, stdout, result); err != nil {
+		return err
+	}
+	if *metricsPath != "" {
+		return report.write(*metricsPath)
+	}
+	return nil
 }
 
 func parseReplayGameArguments(args []string) (map[string]string, error) {

@@ -1046,7 +1046,10 @@ func TestTickRollbackRestoresAudioAndFailedEvent(t *testing.T) {
 	}
 	fail := true
 	callbackErr := errors.New("timer callback failed")
-	if err := session.RegisterNative("testOnTimer", func(_ tjs.Value, _ []tjs.Value) (tjs.Value, error) {
+	if err := session.RegisterNative("testOnTimer", func(_ tjs.Value, args []tjs.Value) (tjs.Value, error) {
+		if len(args) != 0 {
+			t.Fatalf("timer object's onTimer passed arguments %v; want none", args)
+		}
 		if fail {
 			return tjs.VoidValue, callbackErr
 		}

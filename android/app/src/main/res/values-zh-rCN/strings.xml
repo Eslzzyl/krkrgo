@@ -25,7 +25,8 @@
     <string name="error_unable_open_project_file">无法打开项目文件：%1$s</string>
     <string name="error_unknown_content_storage_handle">未知的内容存储句柄：%1$d</string>
     <string name="error_invalid_content_read_range">内容读取范围无效</string>
-    <string name="error_invalid_content_write_offset">内容写入偏移量无效</string>
+    <string name="error_project_permission">请重新选择项目文件夹以授予持久访问权限。</string>
+    <string name="project_private_saves">此项目的存档保存在应用私有目录。</string>
     <string name="error_unable_write_unnamed_project_file">无法写入未命名的项目文件</string>
     <string name="error_unable_create_project_save_file">无法创建项目存档文件：%1$s</string>
     <string name="error_unable_open_project_save_file">无法打开项目存档文件：%1$s</string>

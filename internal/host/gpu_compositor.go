@@ -111,6 +111,7 @@ type GPUCompositor struct {
 	shaders             map[gpuMethodKey]*ebiten.Shader
 	imageOp             *ebiten.Shader
 	copyOp              *ebiten.Shader
+	videoOverlay        *ebiten.Shader
 	vertices            []ebiten.Vertex
 	motionVertices      []ebiten.Vertex
 	motionIndices       []uint16
@@ -289,6 +290,9 @@ func (c *GPUCompositor) Deallocate() {
 	}
 	if c.copyOp != nil {
 		seen[c.copyOp] = struct{}{}
+	}
+	if c.videoOverlay != nil {
+		seen[c.videoOverlay] = struct{}{}
 	}
 	for shader := range seen {
 		shader.Deallocate()
@@ -2047,6 +2051,9 @@ func (c *GPUCompositor) drawNode(plan runtime.RenderPlan, index int, targetType 
 	if c.motionBatching && !motionDirectCandidate(n, targetType) {
 		c.flushMotionBatch()
 	}
+	if n.VideoOverlay {
+		return c.drawVideoOverlay(n)
+	}
 	if n.Type == runtime.LayerEffect || n.Type == runtime.LayerFilter {
 		return fmt.Errorf("%w: layer %d type %d", runtime.ErrUnsupportedLayerType, n.ID, n.Type)
 	}
@@ -2172,11 +2179,7 @@ func (c *GPUCompositor) drawNode(plan runtime.RenderPlan, index int, targetType 
 					if n.GPUStretch {
 						sourceWidth, sourceHeight = n.GPUStretchSourceWidth, n.GPUStretchSourceHeight
 					}
-					role := gpuTextureLayer
-					if n.VideoOverlay {
-						role = gpuTextureVideo
-					}
-					source, err = c.texture(gpuTextureKey{id: n.ID, role: role}, sourceWidth, sourceHeight, n.RGBA, n.ImageHash, n.Type == runtime.LayerOpaque, n.ImageDirty, n.ImageDirtyValid && !n.GPUStretch && n.Motion == nil)
+					source, err = c.texture(gpuTextureKey{id: n.ID, role: gpuTextureLayer}, sourceWidth, sourceHeight, n.RGBA, n.ImageHash, n.Type == runtime.LayerOpaque, n.ImageDirty, n.ImageDirtyValid && !n.GPUStretch && n.Motion == nil)
 				}
 				if err != nil {
 					return err
@@ -2334,6 +2337,68 @@ func (c *GPUCompositor) drawOpaqueLayer(source *ebiten.Image, x0, y0, x1, y1 int
 	options.ColorScale.ScaleAlpha(float32(n.Opacity) / 255)
 	c.front.DrawImage(visible, options)
 }
+
+func (c *GPUCompositor) drawVideoOverlay(n runtime.RenderNode) error {
+	bounds := n.Bounds
+	if bounds.Width <= 0 || bounds.Height <= 0 || n.ImageWidth <= 0 || n.ImageHeight <= 0 {
+		return nil
+	}
+	x, y := int64(bounds.X), int64(bounds.Y)
+	left, top := max(0, x), max(0, y)
+	right, bottom := min(int64(c.width), x+int64(bounds.Width)), min(int64(c.height), y+int64(bounds.Height))
+	if left >= right || top >= bottom {
+		return nil
+	}
+	source, err := c.texture(gpuTextureKey{id: n.ID, role: gpuTextureVideo}, n.ImageWidth, n.ImageHeight, n.RGBA, n.ImageHash, false, runtime.Rect{}, false)
+	if err != nil {
+		return err
+	}
+	if bounds.Width == n.ImageWidth && bounds.Height == n.ImageHeight {
+		var options ebiten.DrawImageOptions
+		options.GeoM.Translate(float64(x), float64(y))
+		options.ColorScale.ScaleAlpha(float32(n.Opacity) / 255)
+		c.front.DrawImage(source, &options)
+		return nil
+	}
+	if c.videoOverlay == nil {
+		c.videoOverlay, err = ebiten.NewShader([]byte(gpuVideoOverlayShaderSource))
+		if err != nil {
+			return fmt.Errorf("compile video overlay shader: %w", err)
+		}
+	}
+	// The clipped quad carries coordinates relative to the original video
+	// rectangle, so clipped rows and columns still sample the same pixels.
+	x0, y0, x1, y1 := float32(left), float32(top), float32(right), float32(bottom)
+	sx0, sy0, sx1, sy1 := float32(left-x), float32(top-y), float32(right-x), float32(bottom-y)
+	c.vertices = append(c.vertices[:0],
+		ebiten.Vertex{DstX: x0, DstY: y0, SrcX: sx0, SrcY: sy0},
+		ebiten.Vertex{DstX: x1, DstY: y0, SrcX: sx1, SrcY: sy0},
+		ebiten.Vertex{DstX: x0, DstY: y1, SrcX: sx0, SrcY: sy1},
+		ebiten.Vertex{DstX: x1, DstY: y1, SrcX: sx1, SrcY: sy1},
+	)
+	uniforms := c.shaderUniforms()
+	c.sourceScale = [2]float32{float32(bounds.Width), float32(bounds.Height)}
+	uniforms["VideoExtent"] = c.sourceScale[:]
+	uniforms["Opacity"] = float32(n.Opacity) / 255
+	c.front.DrawTrianglesShader(c.vertices, c.indices, c.videoOverlay, &ebiten.DrawTrianglesShaderOptions{
+		Images: [4]*ebiten.Image{source}, Uniforms: uniforms,
+	})
+	return nil
+}
+
+const gpuVideoOverlayShaderSource = `//kage:unit pixels
+package main
+
+var VideoExtent vec2
+var Opacity float
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	origin := imageSrc0Origin()
+	pixel := floor(srcPos - origin)
+	sample := floor(pixel * imageSrc0Size() / VideoExtent) + vec2(0.5)
+	return imageSrc0At(origin + sample) * Opacity
+}
+`
 
 func (c *GPUCompositor) drawAlphaLayer(source *ebiten.Image, x0, y0, x1, y1 int64, ax, ay int32, n runtime.RenderNode) {
 	sourceRect, scaleX, scaleY := gpuSourceRect(n, x0, y0, x1, y1)

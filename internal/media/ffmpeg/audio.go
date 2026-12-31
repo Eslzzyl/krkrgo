@@ -22,13 +22,39 @@ func (d *Decoder) convertAudio(state *streamState) (*AudioBlock, error) {
 	if rate <= 0 || rate > 768000 {
 		return nil, fmt.Errorf("%w: invalid audio sample rate %d", ErrMalformed, rate)
 	}
-	count := int64(frame.SampleCount) * int64(channels)
+	pts := frame.PTS
+	if pts == avNoPTSValue {
+		pts = frame.PacketDTS
+	}
+	timeBase := frame.TimeBase
+	if timeBase.Num <= 0 || timeBase.Den <= 0 {
+		timeBase = state.timeBase
+	}
+	start := d.presentationMS(pts, timeBase)
+	if pts == avNoPTSValue {
+		start = d.audioPos
+	}
+	d.audioPos = start + uint64(frame.SampleCount)*1000/uint64(rate)
+	frames := int(frame.SampleCount)
+	skip := 0
+	if start < d.audioFloorMS {
+		delta := d.audioFloorMS - start
+		if delta > uint64(frames)*1000/uint64(rate) {
+			return nil, nil
+		}
+		skip = int((delta*uint64(rate) + 999) / 1000)
+		if skip >= frames {
+			return nil, nil
+		}
+		start = d.audioFloorMS
+	}
+	count := int64(frames-skip) * int64(channels)
 	if count <= 0 || count > MaxPacketBytes {
 		return nil, fmt.Errorf("%w: audio block exceeds memory limit", ErrMalformed)
 	}
 	samples := make([]float32, int(count))
 	planar := frame.Format == sampleFormatU8P || frame.Format == sampleFormatS16P || frame.Format == sampleFormatS32P || frame.Format == sampleFormatFLTP || frame.Format == sampleFormatDBLP
-	for sample := 0; sample < int(frame.SampleCount); sample++ {
+	for sample := skip; sample < frames; sample++ {
 		for channel := 0; channel < channels; channel++ {
 			plane := frame.Data[0]
 			if planar {
@@ -49,33 +75,20 @@ func (d *Decoder) convertAudio(state *streamState) (*AudioBlock, error) {
 			if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
 				return nil, fmt.Errorf("%w: unsupported audio sample format %d", ErrUnsupported, frame.Format)
 			}
-			samples[sample*channels+channel] = value
+			samples[(sample-skip)*channels+channel] = value
 		}
 	}
-	pts := frame.PTS
-	if pts == avNoPTSValue {
-		pts = frame.PacketDTS
-	}
-	timeBase := frame.TimeBase
-	if timeBase.Num <= 0 || timeBase.Den <= 0 {
-		timeBase = state.timeBase
-	}
-	start := rescaleMS(pts, timeBase)
-	if pts == avNoPTSValue || (start == 0 && d.audioPos > 0) {
-		start = d.audioPos
-	}
-	d.audioPos = start + uint64(uint64(frame.SampleCount)*1000/uint64(rate))
 	return &AudioBlock{StartMS: start, SampleRate: uint32(rate), Channels: uint8(channels), Samples: samples}, nil
 }
 
 func readAudioSample(base uintptr, index int, format int) float32 {
 	switch format {
 	case sampleFormatU8, sampleFormatU8P:
-		return (float32(*(*uint8)(unsafe.Pointer(base+uintptr(index)))) - 128) / 128
+		return (float32(*(*uint8)(unsafe.Pointer(base + uintptr(index)))) - 128) / 128
 	case sampleFormatS16, sampleFormatS16P:
-		return float32(*(*int16)(unsafe.Pointer(base+uintptr(index*2)))) / 32768
+		return float32(*(*int16)(unsafe.Pointer(base + uintptr(index*2)))) / 32768
 	case sampleFormatS32, sampleFormatS32P:
-		return float32(float64(*(*int32)(unsafe.Pointer(base+uintptr(index*4)))) / 2147483648)
+		return float32(float64(*(*int32)(unsafe.Pointer(base + uintptr(index*4)))) / 2147483648)
 	case sampleFormatFLT, sampleFormatFLTP:
 		return *(*float32)(unsafe.Pointer(base + uintptr(index*4)))
 	case sampleFormatDBL, sampleFormatDBLP:

@@ -43,9 +43,10 @@ class PersistentProjectCatalog(context: Context) : ProjectCatalog {
         get() = entries
 
     override fun add(name: String, uri: String): ProjectEntry {
-        entries.removeAll { it.uri == uri }
-        val entry = ProjectEntry(UUID.randomUUID().toString(), name, uri)
-        entries += entry
+        val index = entries.indexOfFirst { it.uri == uri }
+        val entry = if (index >= 0) entries[index].copy(name = name)
+            else ProjectEntry(UUID.randomUUID().toString(), name, uri)
+        if (index >= 0) entries[index] = entry else entries += entry
         persist()
         return entry
     }

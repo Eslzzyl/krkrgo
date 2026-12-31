@@ -25,7 +25,8 @@
     <string name="error_unable_open_project_file">Unable to open project file: %1$s</string>
     <string name="error_unknown_content_storage_handle">Unknown content storage handle: %1$d</string>
     <string name="error_invalid_content_read_range">Invalid content read range</string>
-    <string name="error_invalid_content_write_offset">Invalid content write offset</string>
+    <string name="error_project_permission">Select the project folder again to grant persistent access.</string>
+    <string name="project_private_saves">This project uses the app’s private save directory.</string>
     <string name="error_unable_write_unnamed_project_file">Unable to write unnamed project file</string>
     <string name="error_unable_create_project_save_file">Unable to create project save file: %1$s</string>
     <string name="error_unable_open_project_save_file">Unable to open project save file: %1$s</string>

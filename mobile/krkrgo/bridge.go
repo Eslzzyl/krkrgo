@@ -28,7 +28,7 @@ type ContentURIReader interface {
 	List(path string) (string, error)
 	Stat(path string) (int64, error)
 	Mkdir(path string) error
-	Write(path string, offset int64, data []byte) error
+	Replace(path string, data []byte) error
 	Delete(path string) error
 }
 
@@ -163,16 +163,14 @@ func (b *contentSaveBackend) Read(name string) ([]byte, error) {
 	return data, nil
 }
 
-func (b *contentSaveBackend) Write(name string, data []byte, offset int64) error {
-	if err := b.reader.Write(b.path(name), offset, data); err != nil {
+func (b *contentSaveBackend) Replace(name string, data []byte) error {
+	if err := b.reader.Replace(b.path(name), data); err != nil {
 		return err
 	}
 	b.mu.Lock()
-	if b.files == nil {
-		b.files = make(map[string]struct{})
+	if b.ready {
+		b.files[name] = struct{}{}
 	}
-	b.files[name] = struct{}{}
-	b.ready = true
 	b.mu.Unlock()
 	return nil
 }
@@ -270,15 +268,8 @@ type controller struct {
 	mu            sync.RWMutex
 	game          *host.Game
 	audioOutput   *host.AudioOutput
-	retiredGames  []retiredGame
 	paused        bool
-	started       bool
 	exitRequested bool
-}
-
-type retiredGame struct {
-	game        *host.Game
-	audioOutput *host.AudioOutput
 }
 
 type mobileGame struct {
@@ -299,10 +290,11 @@ func OpenGame(project string) error {
 	return globalController.openGame(project)
 }
 
-// OpenGameWithContentURI opens a project directly from a content URI. Saves
-// are written below the selected game's savedata directory.
-func OpenGameWithContentURI(uri string, reader ContentURIReader) error {
-	return globalController.openContentGame(uri, reader)
+// OpenGameWithContentURI opens a project directly from a content URI. An empty
+// saveDir uses the tree's savedata; otherwise it is an app-owned save path.
+// The native host resumes the game when its view becomes active.
+func OpenGameWithContentURI(uri string, reader ContentURIReader, saveDir string) error {
+	return globalController.openContentGame(uri, reader, saveDir)
 }
 
 // PauseGame suspends runtime ticks while the Android view remains attached.
@@ -318,7 +310,7 @@ func PauseGame() {
 // ResumeGame resumes runtime ticks after the Android view becomes active.
 func ResumeGame() {
 	globalController.mu.Lock()
-	if globalController.game != nil {
+	if globalController.game != nil && !globalController.exitRequested {
 		globalController.paused = false
 		if globalController.audioOutput != nil {
 			_ = globalController.audioOutput.Resume()
@@ -355,51 +347,33 @@ func (c *controller) openGame(project string) error {
 	if err != nil {
 		return err
 	}
-	game := host.NewGameWithInitialWindowSize(session, host.DefaultWidth, host.DefaultHeight, 1)
-	audioOutput, err := newAudioOutput()
-	if err != nil {
-		_ = session.Close()
-		return err
-	}
-	if err := game.AttachAudioOutput(audioOutput); err != nil {
-		_ = audioOutput.Close()
-		_ = session.Close()
-		return err
-	}
-
-	c.mu.Lock()
-	oldGame := c.game
-	oldAudioOutput := c.audioOutput
-	c.game = game
-	c.audioOutput = audioOutput
-	c.paused = false
-	c.started = true
-	c.exitRequested = false
-	if oldGame != nil || oldAudioOutput != nil {
-		c.retiredGames = append(c.retiredGames, retiredGame{game: oldGame, audioOutput: oldAudioOutput})
-	}
-	c.mu.Unlock()
-
-	return nil
+	return c.installSession(session, false)
 }
 
-func (c *controller) openContentGame(uri string, reader ContentURIReader) error {
+func (c *controller) openContentGame(uri string, reader ContentURIReader, saveDir string) error {
 	uri = strings.TrimSpace(uri)
 	if uri == "" || reader == nil {
 		return fmt.Errorf("content project URI and reader are required")
+	}
+	var saveBackend runtime.SaveStorageBackend
+	if saveDir == "" {
+		if err := reader.Mkdir("savedata"); err != nil {
+			return fmt.Errorf("create game save directory: %w", err)
+		}
+		saveBackend = &contentSaveBackend{reader: reader, root: "savedata"}
 	}
 	storage, err := assets.OpenContentProject(uri, contentBackend{reader: reader}, core.DefaultLimits())
 	if err != nil {
 		return fmt.Errorf("open content project: %w", err)
 	}
-	if err := reader.Mkdir("savedata"); err != nil {
-		return fmt.Errorf("create game save directory: %w", err)
-	}
-	saveBackend := &contentSaveBackend{reader: reader, root: "savedata"}
-	session, err := krkrgocli.NewSessionWithStorageAndSaveBackend(storage, strings.TrimRight(uri, "/")+"/savedata", saveBackend, defaultBudget, nil)
+	session, err := krkrgocli.NewSessionWithStorageAndSaveBackend(storage, saveDir, saveBackend, defaultBudget, nil)
 	if err != nil {
 		return err
 	}
+	return c.installSession(session, true)
+}
+
+func (c *controller) installSession(session *runtime.Session, paused bool) error {
 	game := host.NewGameWithInitialWindowSize(session, host.DefaultWidth, host.DefaultHeight, 1)
 	audioOutput, err := newAudioOutput()
 	if err != nil {
@@ -412,19 +386,17 @@ func (c *controller) openContentGame(uri string, reader ContentURIReader) error 
 		return err
 	}
 
+	if paused {
+		audioOutput.Pause()
+	}
 	c.mu.Lock()
-	oldGame := c.game
-	oldAudioOutput := c.audioOutput
+	oldGame, oldAudioOutput := c.game, c.audioOutput
 	c.game = game
 	c.audioOutput = audioOutput
-	c.paused = false
-	c.started = true
+	c.paused = paused
 	c.exitRequested = false
-	if oldGame != nil || oldAudioOutput != nil {
-		c.retiredGames = append(c.retiredGames, retiredGame{game: oldGame, audioOutput: oldAudioOutput})
-	}
 	c.mu.Unlock()
-
+	releaseGame(oldGame, oldAudioOutput)
 	return nil
 }
 
@@ -435,12 +407,9 @@ func (c *controller) closeGame() {
 	c.game = nil
 	c.audioOutput = nil
 	c.paused = false
-	c.started = false
 	c.exitRequested = false
-	if game != nil || audioOutput != nil {
-		c.retiredGames = append(c.retiredGames, retiredGame{game: game, audioOutput: audioOutput})
-	}
 	c.mu.Unlock()
+	releaseGame(game, audioOutput)
 }
 
 func newAudioOutput() (*host.AudioOutput, error) {
@@ -463,22 +432,11 @@ func releaseGame(game *host.Game, audioOutput *host.AudioOutput) {
 	}
 }
 
-func (c *controller) releaseRetiredGames() {
-	c.mu.Lock()
-	retired := c.retiredGames
-	c.retiredGames = nil
-	c.mu.Unlock()
-	for _, item := range retired {
-		releaseGame(item.game, item.audioOutput)
-	}
-}
-
 func (g *mobileGame) Update() error {
 	if g == nil || g.owner == nil {
 		return nil
 	}
 	owner := g.owner
-	owner.releaseRetiredGames()
 	owner.mu.RLock()
 	if owner.paused || owner.exitRequested || owner.game == nil {
 		owner.mu.RUnlock()

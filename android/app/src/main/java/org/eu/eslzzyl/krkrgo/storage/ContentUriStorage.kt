@@ -83,20 +83,19 @@ class ContentUriStorage(
         ensureDirectory(path)
     }
 
-    override fun write(path: String, offset: Long, data: ByteArray) {
-        require(offset >= 0) { context.getString(R.string.error_invalid_content_write_offset) }
+    override fun replace(path: String, data: ByteArray) {
         val name = path.substringAfterLast('/')
         require(name.isNotEmpty()) {
             context.getString(R.string.error_unable_write_unnamed_project_file)
         }
         val parentPath = path.substringBeforeLast('/', "")
         val parent = ensureDirectory(parentPath)
-        val document = resolve(path) ?: parent.createFile("application/octet-stream", name)
-            ?: error(context.getString(R.string.error_unable_create_project_save_file, path))
+        val document = resolve(path) ?: parent.createFile("application/octet-stream", name)?.also {
+            children.remove(parentPath)
+        } ?: error(context.getString(R.string.error_unable_create_project_save_file, path))
         val descriptor = resolver.openFileDescriptor(document.uri, "rwt")
             ?: error(context.getString(R.string.error_unable_open_project_save_file, path))
         ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { stream ->
-            stream.channel.position(offset)
             stream.write(data)
             stream.flush()
         }

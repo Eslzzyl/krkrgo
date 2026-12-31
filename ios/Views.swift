@@ -15,7 +15,8 @@ struct RootView: View {
                 LauncherScreen(
                     catalog: appState.catalog,
                     isImporting: appState.isImporting || appState.isPickingFolder,
-                    isLaunching: appState.isLaunching,
+                    launchingProjectID: appState.launchingProjectID,
+                    onCancelLaunch: { appState.cancelLaunch() },
                     onAddProject: { appState.beginFolderSelection() },
                     onLaunch: { appState.launch($0) },
                 )
@@ -55,7 +56,8 @@ struct RootView: View {
 struct LauncherScreen: View {
     @ObservedObject var catalog: ProjectCatalog
     let isImporting: Bool
-    let isLaunching: Bool
+    let launchingProjectID: UUID?
+    let onCancelLaunch: () -> Void
     let onAddProject: () -> Void
     let onLaunch: (ProjectEntry) -> Void
 
@@ -89,7 +91,7 @@ struct LauncherScreen: View {
                         ForEach(catalog.projects) { project in
                             ProjectRow(
                                 project: project,
-                                isLaunching: isLaunching,
+                                isLaunching: launchingProjectID == project.id,
                                 onLaunch: { onLaunch(project) },
                             )
                         }
@@ -98,9 +100,14 @@ struct LauncherScreen: View {
                 }
             }
             .navigationBarTitle(Text(Localization.text(.launcherLibrary)), displayMode: .large)
-            .navigationBarItems(trailing: Button(action: onAddProject) {
-                Image(systemName: "plus")
-            }.disabled(isImporting))
+            .navigationBarItems(trailing: HStack {
+                if launchingProjectID != nil {
+                    Button(Localization.text(.actionCancel), action: onCancelLaunch)
+                }
+                Button(action: onAddProject) {
+                    Image(systemName: "plus")
+                }.disabled(isImporting)
+            })
         }
     }
 }

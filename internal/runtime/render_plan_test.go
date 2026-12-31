@@ -249,7 +249,7 @@ func TestGPUPlanTracksVisibleVideoFrames(t *testing.T) {
 	if err := video.Pause(); err != nil {
 		t.Fatal(err)
 	}
-	capture(false, 0)
+	capture(true, 1)
 }
 
 func TestGPUPlanImageRevisionTracksLayerMutation(t *testing.T) {

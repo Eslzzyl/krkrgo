@@ -1,0 +1,6 @@
+[
+  {"at_ms": 320, "action": "checkpoint", "name": "static", "inspect": ["global.baselineTicks"]},
+  {"at_ms": 320, "action": "assert", "expression": "global.baselineTimer.enabled = true"},
+  {"at_ms": 1280, "action": "checkpoint", "name": "moving", "inspect": ["global.baselineTicks"]},
+  {"at_ms": 1280, "action": "assert", "expression": "global.baselineTicks > 0"}
+]

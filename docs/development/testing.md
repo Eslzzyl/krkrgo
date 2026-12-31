@@ -16,6 +16,8 @@ go run ./cmd/krkrgo-tool replay --project DIR --input replay.json --output temp/
 
 `--step-ms` advances the virtual clock; `--budget` limits instructions. The replay CLI defaults to a 16 ms step. Inspect errors and checkpoints in the result, and record the project, input, step, budget, and source revision when comparing runs. Headless replay exercises CPU frame capture and deterministic audio. For CPU/GPU differences and real-window measurements, see [graphics](../reference/graphics.md) and [the performance report](performance.md).
 
+Use `--metrics FILE` for a separate headless timing and allocation report. The [performance baseline](performance-headless.md#通用回放基线) includes a self-contained project and replay input.
+
 The semantic target is the official C++ [Kirikiri Z project](https://github.com/krkrz/krkrz). Current coverage and limitations are maintained in the [runtime](../reference/runtime.md), [graphics](../reference/graphics.md), [media](../reference/audio-video.md), and [platform](../reference/platform.md) reference guides.
 
 ## Historical build and test records

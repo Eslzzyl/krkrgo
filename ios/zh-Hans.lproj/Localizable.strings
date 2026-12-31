@@ -1,6 +1,7 @@
 "operation_failed" = "操作失败";
 "unknown_error" = "未知错误";
 "action_ok" = "确定";
+"action_cancel" = "取消";
 "launcher_start_library" = "开始使用游戏库";
 "launcher_description" = "选择项目文件夹，从 krkrgo 启动游戏。";
 "action_opening" = "正在打开…";

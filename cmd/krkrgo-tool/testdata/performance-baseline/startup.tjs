@@ -1,0 +1,35 @@
+var window = new Window();
+window.setInnerSize(1280, 720);
+var root = new Layer(window);
+root.setSize(1280, 720);
+root.setImageSize(1280, 720);
+root.type = ltOpaque;
+root.fillRect(0, 0, 1280, 720, 0xff203040);
+root.visible = true;
+
+var card = new Layer(window, root);
+card.setSize(576, 384);
+card.setImageSize(576, 384);
+card.type = ltAlpha;
+card.fillRect(0, 0, 576, 384, 0xffe3b23c);
+card.opacity = 180;
+card.setPos(72, 96);
+card.visible = true;
+
+var cursor = new Layer(window, root);
+cursor.setSize(128, 128);
+cursor.setImageSize(128, 128);
+cursor.type = ltAlpha;
+cursor.fillRect(0, 0, 128, 128, 0xff58d1c9);
+cursor.opacity = 152;
+cursor.setPos(96, 320);
+cursor.visible = true;
+
+global.baselineTicks = 0;
+var owner = %[];
+owner.action = function(event) {
+	global.baselineTicks++;
+	cursor.left = 96 + (global.baselineTicks * 12) % 960;
+};
+global.baselineTimer = new Timer(owner);
+global.baselineTimer.interval = 16;

@@ -2,6 +2,7 @@ package ffmpeg
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"unsafe"
 )
@@ -42,8 +43,18 @@ func (d *Decoder) convertVideo(state *streamState) (*Frame, error) {
 	if timeBase.Num <= 0 || timeBase.Den <= 0 {
 		timeBase = state.timeBase
 	}
-	frame := &Frame{Index: d.frameSeq, Width: avFrame.Width, Height: avFrame.Height, PTSMS: rescaleMS(pts, timeBase), RGBA: rgba}
-	d.frameSeq++
+	index := d.frameSeq
+	var at uint64
+	if pts != avNoPTSValue {
+		at = d.presentationMS(pts, timeBase)
+		if d.metadata.FPS > 0 {
+			index = uint64(math.Round(float64(at) * d.metadata.FPS / 1000))
+		}
+	} else if d.metadata.FPS > 0 {
+		at = uint64(math.Round(float64(index) * 1000 / d.metadata.FPS))
+	}
+	frame := &Frame{Index: index, Width: avFrame.Width, Height: avFrame.Height, PTSMS: at, RGBA: rgba}
+	d.frameSeq = index + 1
 	runtime.KeepAlive(d)
 	return frame, nil
 }

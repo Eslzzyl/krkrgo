@@ -190,20 +190,28 @@ func (s *Services) asyncTriggerAction(vm *tjs.VM, id tjs.ObjectID, budget *uint6
 	if function.Kind() != tjs.KindObject || function.IsNull() {
 		return nil
 	}
-	event, err := vm.NewDictionary()
+	event, err := newNativeActionEvent(vm, "onFire", id)
 	if err != nil {
-		return err
-	}
-	eventObject, ok := vm.Objects.Lookup(event.ObjectRef().Object)
-	if !ok {
-		return fmt.Errorf("AsyncTrigger.onFire event was not registered")
-	}
-	if err := eventObject.Set("type", tjs.StringValue("onFire")); err != nil {
-		return err
-	}
-	if err := eventObject.Set("target", tjs.ObjectValue(tjs.NewObjectRef(id))); err != nil {
 		return err
 	}
 	_, err = vm.CallFunction(function, tjs.ObjectValue(action.owner), []tjs.Value{event}, s, budget)
 	return err
+}
+
+func newNativeActionEvent(vm *tjs.VM, eventType string, target tjs.ObjectID) (tjs.Value, error) {
+	event, err := vm.NewDictionary()
+	if err != nil {
+		return tjs.VoidValue, err
+	}
+	eventObject, ok := vm.Objects.Lookup(event.ObjectRef().Object)
+	if !ok {
+		return tjs.VoidValue, fmt.Errorf("%s event was not registered", eventType)
+	}
+	if err := eventObject.Set("type", tjs.StringValue(eventType)); err != nil {
+		return tjs.VoidValue, err
+	}
+	if err := eventObject.Set("target", tjs.ObjectValue(tjs.NewObjectRef(target))); err != nil {
+		return tjs.VoidValue, err
+	}
+	return event, nil
 }

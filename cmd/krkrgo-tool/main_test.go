@@ -110,6 +110,56 @@ func toolTestU64(dst []byte, value uint64) []byte {
 	return append(dst, b[:]...)
 }
 
+func TestReplayMetricsPreserveBaselineFrames(t *testing.T) {
+	project := filepath.Join("testdata", "performance-baseline")
+	metricsPath := filepath.Join(t.TempDir(), "metrics.json")
+	args := []string{"replay", "--project", project, "--save-dir", t.TempDir(), "--input", filepath.Join(project, "replay.json")}
+	var plain, measured, stderr bytes.Buffer
+	if err := run(args, strings.NewReader(""), &plain, &stderr); err != nil {
+		t.Fatalf("replay: %v\n%s", err, &stderr)
+	}
+	if err := run(append(args, "--metrics", metricsPath), strings.NewReader(""), &measured, &stderr); err != nil {
+		t.Fatalf("measured replay: %v\n%s", err, &stderr)
+	}
+	if !bytes.Equal(plain.Bytes(), measured.Bytes()) {
+		t.Fatal("metrics changed deterministic replay output")
+	}
+	var result host.ReplayResult
+	if err := json.Unmarshal(measured.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Frames) != 81 || result.FinalTimeMS != 1280 {
+		t.Fatalf("baseline recorded %d frames at %d ms, want 81 at 1280 ms", len(result.Frames), result.FinalTimeMS)
+	}
+	first, last := result.Frames[0], result.Frames[80]
+	if first.Width != 1280 || first.Height != 720 || first.SHA256 != result.Frames[20].SHA256 || first.SHA256 == last.SHA256 {
+		t.Fatalf("unexpected static and moving baseline frames: %+v and %+v", first, last)
+	}
+	data, err := os.ReadFile(metricsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report replayMetricsReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Replay.Tick.Samples != 80 || report.Replay.Capture.Samples != 80 || report.Replay.Frame.Samples != 80 {
+		t.Fatalf("wrong number of measured ticks: %#v", report.Replay)
+	}
+	if frame := report.Replay.Frame; frame.P50 < 0 || frame.P50 > frame.P95 || frame.P95 > frame.P99 || frame.P99 > frame.Max {
+		t.Fatalf("invalid frame latencies: %#v", frame)
+	}
+}
+
+func TestReplayMetricsRejectsResultPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "result.json")
+	var stdout, stderr bytes.Buffer
+	err := run([]string{"replay", "--project", ".", "--output", path, "--metrics", path}, strings.NewReader("[]"), &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "must use a separate file") {
+		t.Fatalf("replay error = %v, want metrics path conflict", err)
+	}
+}
+
 func TestRunWritesPartialReplayResultOnError(t *testing.T) {
 	for _, outputMode := range []string{"stdout", "file"} {
 		t.Run(outputMode, func(t *testing.T) {

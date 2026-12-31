@@ -149,6 +149,7 @@ const (
 
 	avSeekSize       = 0x10000
 	avSeekBackward   = 1
+	avSeekByte       = 2
 	avFormatCustomIO = 0x0080
 	avNoPTSValue     = int64(-1 << 63)
 	avErrorEOF       = int32(-541478725)

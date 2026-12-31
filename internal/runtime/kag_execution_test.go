@@ -74,6 +74,44 @@ func TestKAGExecutionConditionalBranches(t *testing.T) {
 	}
 }
 
+func TestKAGExecutionSkipsAttributesInInactiveBranches(t *testing.T) {
+	session := NewSession(DefaultServices(), 100_000)
+	defer session.Close()
+	scenario := `[if exp="false"]
+[emit cond="missingFunction()"]
+[if exp="missingFunction()" cond="missingFunction()"]
+[emit cond="sideEffect()"]
+[endif]
+[elsif exp="true"]
+[emit value=selected cond="sideEffect()"]
+[elsif exp="missingFunction()" cond="missingFunction()"]
+[emit cond="sideEffect()"]
+[else]
+[emit cond="sideEffect()"]
+[endif]
+[ignore]
+[emit cond="missingFunction()"]
+[endignore]
+[end]`
+	source := `Plugins.link("plugin/KAGParser.dll");
+var parser = new KAGParser();
+global.calls = 0;
+global.emitted = "";
+global.sideEffect = function() { global.calls++; return true; };
+parser.loadScenario("skipped-cond.ks", ` + strconv.Quote(scenario) + `);
+var tag;
+while ((tag = parser.getNextTag()) !== void) {
+	if (tag.tagname == "emit") global.emitted += tag.value;
+}`
+	if _, err := session.executeSource("<skipped-cond>", source, false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := session.Evaluate(`global.emitted + ":" + global.calls`)
+	if err != nil || got.Text() != "selected:1" {
+		t.Fatalf("visible tags and cond calls = %q, %v; want selected:1", got.Text(), err)
+	}
+}
+
 func TestKAGExecutionCallReturn(t *testing.T) {
 	parser, err := NewKAGParser("call.ks", "@call target=\"sub\"\nmain\n@end\n*sub\nsub\n@return\n")
 	if err != nil {

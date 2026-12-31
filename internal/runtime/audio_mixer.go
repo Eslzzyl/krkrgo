@@ -60,6 +60,7 @@ func (s *MixerSource) Position() uint64 {
 }
 
 type videoMixerState struct {
+	epoch        uint64
 	pending      [][2]float32
 	blockLengths []int
 	sourceRate   uint32
@@ -98,9 +99,13 @@ func (s *videoMixerState) append(blocks []VideoAudioBlock) error {
 	return nil
 }
 
-func (s *videoMixerState) mix(frames int, target []float32, gain [2]float32) int {
+func (s *videoMixerState) mix(frames int, target []float32, gain [2]float32, rate float64) int {
 	if s == nil || s.sourceRate == 0 || len(s.pending) == 0 {
 		return 0
+	}
+	step := uint64(math.Round(float64(s.sourceRate) * rate))
+	if step == 0 {
+		step = 1
 	}
 	for frame := range frames {
 		position := s.phase / OutputRate
@@ -117,7 +122,7 @@ func (s *videoMixerState) mix(frames int, target []float32, gain [2]float32) int
 		right := current[1] + (next[1]-current[1])*fraction
 		target[frame*2] += left * gain[0]
 		target[frame*2+1] += right * gain[1]
-		s.phase += uint64(s.sourceRate)
+		s.phase += step
 	}
 	drop := int(s.phase / OutputRate)
 	if drop > len(s.pending) {
@@ -326,20 +331,25 @@ func (m *AudioMixer) Mix(frames int) ([]float32, error) {
 			continue
 		}
 		video.mu.Lock()
-		if video.status != VideoPlaying {
+		if video.status != VideoPlaying && !video.audioTail {
 			video.mu.Unlock()
 			continue
 		}
 		blocks := append([]VideoAudioBlock(nil), video.audioQueue...)
 		volume := clampGain(video.volume) * global
-		balance := video.balance
+		balance, rate, epoch := video.balance, video.rate, video.audioEpoch
 		video.mu.Unlock()
-		state := m.videoStates[video].clone()
+		state := m.videoStates[video]
+		if state.epoch == epoch {
+			state = state.clone()
+		} else {
+			state = videoMixerState{epoch: epoch}
+		}
 		if err := state.append(blocks); err != nil {
 			return nil, err
 		}
 		gain := [2]float32{volume * (1 - maxFloat(float32(balance)/100000, 0)), volume * (1 + minFloat(float32(balance)/100000, 0))}
-		state.mix(frames, output, gain)
+		state.mix(frames, output, gain, rate)
 		stagedVideos = append(stagedVideos, stagedVideo{video: video, state: state, takeBlocks: len(blocks)})
 	}
 	for i := range output {
@@ -356,15 +366,17 @@ func (m *AudioMixer) Mix(frames int) ([]float32, error) {
 		state.source.events = state.events
 	}
 	for _, state := range stagedVideos {
-		m.videoStates[state.video] = state.state
-		if state.takeBlocks == 0 {
-			continue
-		}
 		state.video.mu.Lock()
-		if state.takeBlocks > len(state.video.audioQueue) {
-			state.takeBlocks = len(state.video.audioQueue)
+		if state.video.audioEpoch == state.state.epoch {
+			m.videoStates[state.video] = state.state
+			queue := state.video.audioQueue
+			n := copy(queue, queue[state.takeBlocks:])
+			clear(queue[n:])
+			state.video.audioQueue = queue[:n]
+			if n == 0 && len(state.state.pending) == 0 {
+				state.video.audioTail = false
+			}
 		}
-		state.video.audioQueue = append(state.video.audioQueue[:0], state.video.audioQueue[state.takeBlocks:]...)
 		state.video.mu.Unlock()
 	}
 	m.producedFrames += uint64(frames)

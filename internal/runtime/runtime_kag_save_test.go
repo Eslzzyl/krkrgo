@@ -86,12 +86,17 @@ func TestSaveStorageAtomicContained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Write("slot/one.sav", []byte("new")); err != nil {
-		t.Fatal(err)
-	}
-	got, err := s.Read("slot/one.sav")
-	if err != nil || string(got) != "new" {
-		t.Fatalf("read = %q, %v", got, err)
+	for _, data := range []string{"abcdef", "xy", ""} {
+		if err := s.Write("slot/one.sav", []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := NewSaveStorage(project, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := reopened.Read("slot/one.sav"); err != nil || string(got) != data {
+			t.Fatalf("read after reopening = %q, %v; want %q", got, err, data)
+		}
 	}
 	uri := localStorageURI(filepath.Join(project, "savedata", "slot", "uri.sav"))
 	if err := s.Write(uri, []byte("uri")); err != nil {
@@ -109,6 +114,42 @@ func TestSaveStorageAtomicContained(t *testing.T) {
 	}
 	if err := s.Write("outside/escape", []byte("bad")); err == nil {
 		t.Fatal("write followed symlink parent")
+	}
+}
+
+type saveTestBackend struct {
+	SaveStorageBackend
+	data                []byte
+	readErr, replaceErr error
+}
+
+func (b *saveTestBackend) Read(string) ([]byte, error) {
+	return append([]byte(nil), b.data...), b.readErr
+}
+func (b *saveTestBackend) Exists(string) (bool, error) { return true, nil }
+func (b *saveTestBackend) Mkdir(string) error          { return nil }
+func (b *saveTestBackend) Replace(_ string, data []byte) error {
+	if b.replaceErr != nil {
+		return b.replaceErr
+	}
+	b.data = append(b.data[:0], data...)
+	return nil
+}
+
+func TestSaveBackendOffsetPreservesPrefixAndFailedWritePreservesFile(t *testing.T) {
+	backend := &saveTestBackend{data: []byte("abcdef")}
+	save := &SaveStorage{Backend: backend}
+	if err := save.writeAt("slot.sav", []byte("x"), 2); err != nil || string(backend.data) != "abx" {
+		t.Fatalf("offset replacement = %q, %v; want abx", backend.data, err)
+	}
+	failure := errors.New("provider failed")
+	backend.readErr = failure
+	if err := save.writeAt("slot.sav", []byte("bad"), 1); !errors.Is(err, failure) || string(backend.data) != "abx" {
+		t.Fatalf("replacement after failed read = %q, %v; want original and failure", backend.data, err)
+	}
+	backend.readErr, backend.replaceErr = nil, failure
+	if err := save.Write("slot.sav", nil); !errors.Is(err, failure) || string(backend.data) != "abx" {
+		t.Fatalf("failed replacement = %q, %v; want original and failure", backend.data, err)
 	}
 }
 

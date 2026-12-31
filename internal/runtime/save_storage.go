@@ -24,7 +24,7 @@ var (
 // a Storage Access Framework implementation.
 type SaveStorageBackend interface {
 	Read(name string) ([]byte, error)
-	Write(name string, data []byte, offset int64) error
+	Replace(name string, data []byte) error
 	Delete(name string) error
 	Exists(name string) (bool, error)
 	List(prefix string) ([]string, error)
@@ -367,8 +367,8 @@ func (s *SaveStorage) writeAt(name string, data []byte, offset int64) error {
 }
 
 func (s *SaveStorage) writeAtMode(name string, data []byte, offset int64, mode os.FileMode) error {
-	if offset < 0 {
-		return fmt.Errorf("negative save offset")
+	if offset < 0 || uint64(offset) > uint64(int(^uint(0)>>1)-len(data)) {
+		return fmt.Errorf("invalid save offset %d", offset)
 	}
 	if s != nil && s.Backend != nil {
 		n, err := s.backendName(name)
@@ -385,15 +385,15 @@ func (s *SaveStorage) writeAtMode(name string, data []byte, offset int64, mode o
 		}
 		if offset > 0 {
 			old, readErr := s.Backend.Read(n)
-			if readErr == nil {
-				if int64(len(old)) < offset {
-					old = append(old, make([]byte, int(offset)-len(old))...)
+			if readErr != nil {
+				exists, err := s.Backend.Exists(n)
+				if err != nil || exists {
+					return errors.Join(readErr, err)
 				}
-				old = append(old[:int(offset)], data...)
-				data = old
 			}
+			data = saveDataAt(old, data, int(offset))
 		}
-		return s.Backend.Write(n, data, 0)
+		return s.Backend.Replace(n, data)
 	}
 	_, path, err := s.path(name)
 	if err != nil {
@@ -411,12 +411,11 @@ func (s *SaveStorage) writeAtMode(name string, data []byte, offset int64, mode o
 		return statErr
 	}
 	if offset > 0 {
-		old, _ := os.ReadFile(path)
-		if int64(len(old)) < offset {
-			old = append(old, make([]byte, int(offset)-len(old))...)
+		old, err := os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			return err
 		}
-		old = append(old[:int(offset)], data...)
-		data = old
+		data = saveDataAt(old, data, int(offset))
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".krkrgo-save-*")
 	if err != nil {
@@ -452,6 +451,15 @@ func (s *SaveStorage) writeAtMode(name string, data []byte, offset int64, mode o
 	}
 	return nil
 }
+
+// TextStream retains the prefix up to its write offset and replaces the suffix.
+func saveDataAt(old, data []byte, offset int) []byte {
+	if offset > len(old) {
+		old = append(old, make([]byte, offset-len(old))...)
+	}
+	return append(old[:offset], data...)
+}
+
 func (s *SaveStorage) WriteFile(name string, data []byte) error { return s.Write(name, data) }
 func (s *SaveStorage) Save(name string, data []byte) error      { return s.Write(name, data) }
 

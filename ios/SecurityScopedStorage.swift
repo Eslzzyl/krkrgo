@@ -144,22 +144,24 @@ final class SecurityScopedStorage: NSObject, KRKRGOContentURIReader {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     }
 
-    func write(_ path: String?, offset: Int64, data: Data?) throws {
-        guard offset >= 0 else {
-            throw CocoaError(.fileWriteInvalidFileName)
-        }
+    func replace(_ path: String?, data: Data?) throws {
         let url = try url(for: path)
         guard url != root else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var writeError: Error?
+        coordinator.coordinate(writingItemAt: url, options: .forReplacing, error: &coordinationError) { destination in
+            do {
+                try (data ?? Data()).write(to: destination, options: .atomic)
+            } catch {
+                writeError = error
+            }
         }
-        let handle = try FileHandle(forWritingTo: url)
-        defer { try? handle.close() }
-        try handle.seek(toOffset: UInt64(offset))
-        try handle.write(contentsOf: data ?? Data())
+        if let coordinationError { throw coordinationError }
+        if let writeError { throw writeError }
     }
 
     func delete(_ path: String?) throws {

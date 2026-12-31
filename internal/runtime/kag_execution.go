@@ -616,15 +616,23 @@ func (p *KAGParser) Step(budget *uint64) (KAGEvent, error) {
 		}
 		if token.Kind == kag.KindTag && token.Tag != nil {
 			name := token.Tag.Name
-			condition, err := p.takeTagCondition(token.Tag, budget)
-			if err != nil {
-				return KAGEvent{}, kagLocationError(token.Location, err)
+			evaluate := p.ignoreDepth == 0 && p.conditionActive()
+			if name == "elsif" {
+				// Only a branch still eligible for selection needs its attributes.
+				evaluate = false
+				if n := len(p.conditions); p.ignoreDepth == 0 && n != 0 {
+					branch := p.conditions[n-1]
+					evaluate = branch.parentActive && !branch.branchTaken
+				}
 			}
-			// The reference drops a tag whose cond is false before dispatching
-			// it, yet still feeds if/elsif/else/endif/ignore/endignore into the
-			// conditional state machine.
-			if !condition && !kagConditionalTag(name) {
-				continue
+			if evaluate {
+				condition, err := p.takeTagCondition(token.Tag, budget)
+				if err != nil {
+					return KAGEvent{}, kagLocationError(token.Location, err)
+				}
+				if !condition && !kagConditionalTag(name) {
+					continue
+				}
 			}
 			if token.InlineScript != nil {
 				for remaining := token.InlineScript.LineCount; remaining > 0; remaining-- {
@@ -656,7 +664,7 @@ func (p *KAGParser) Step(budget *uint64) (KAGEvent, error) {
 			if p.ignoreDepth != 0 {
 				continue
 			}
-			if p.conditionActive() || name == "if" || name == "elsif" || name == "else" || name == "endif" {
+			if evaluate {
 				resolved, err := p.resolveKAGTag(token.Tag, budget)
 				if err != nil {
 					return KAGEvent{}, kagLocationError(token.Location, err)
@@ -667,14 +675,11 @@ func (p *KAGParser) Step(budget *uint64) (KAGEvent, error) {
 			if err != nil {
 				return KAGEvent{}, kagLocationError(token.Location, err)
 			}
-			if control {
+			if control || !p.conditionActive() {
 				continue
 			}
 			switch name {
 			case "jump", "goto":
-				if !p.conditionActive() {
-					continue
-				}
 				label, hasTarget := token.Tag.Get("target")
 				if !hasTarget {
 					label, hasTarget = token.Tag.Get("label")
@@ -688,9 +693,6 @@ func (p *KAGParser) Step(budget *uint64) (KAGEvent, error) {
 				}
 				continue
 			case "call":
-				if !p.conditionActive() {
-					continue
-				}
 				label, ok := token.Tag.Get("target")
 				if !ok {
 					label, ok = token.Tag.Get("label")
@@ -719,9 +721,6 @@ func (p *KAGParser) Step(budget *uint64) (KAGEvent, error) {
 				}
 				continue
 			case "return":
-				if !p.conditionActive() {
-					continue
-				}
 				processReturn := true
 				if p.callbacks != nil && p.callbacks.OnReturn != nil {
 					var err error
@@ -760,9 +759,6 @@ func (p *KAGParser) Step(budget *uint64) (KAGEvent, error) {
 				}
 				continue
 			case "end":
-				if !p.conditionActive() {
-					continue
-				}
 				if len(p.conditions) != 0 {
 					return KAGEvent{}, kagLocationError(token.Location, fmt.Errorf("KAG end encountered before endif"))
 				}
@@ -773,9 +769,6 @@ func (p *KAGParser) Step(budget *uint64) (KAGEvent, error) {
 				event.Location.Column = token.Location.Column
 				return event, nil
 			case "macro":
-				if !p.conditionActive() {
-					continue
-				}
 				macroName, ok := token.Tag.Get("name")
 				if !ok || strings.TrimSpace(macroName) == "" {
 					return KAGEvent{}, kagLocationError(token.Location, fmt.Errorf("KAG macro missing name"))
@@ -824,9 +817,6 @@ func (p *KAGParser) Step(budget *uint64) (KAGEvent, error) {
 				}
 				continue
 			case "pmacro":
-				if !p.conditionActive() {
-					continue
-				}
 				paramName, ok := token.Tag.Get("name")
 				if !ok || strings.TrimSpace(paramName) == "" {
 					return KAGEvent{}, kagLocationError(token.Location, fmt.Errorf("KAG parameter macro missing name"))
@@ -843,9 +833,6 @@ func (p *KAGParser) Step(budget *uint64) (KAGEvent, error) {
 				p.paramMacroDefs[strings.ToLower(strings.TrimSpace(paramName))] = attributes
 				continue
 			case "erasemacro", "erasepmacro":
-				if !p.conditionActive() {
-					continue
-				}
 				macroName, ok := token.Tag.Get("name")
 				if !ok || macroName == "" {
 					return KAGEvent{}, kagLocationError(token.Location, fmt.Errorf("KAG %s missing name", name))
@@ -864,14 +851,8 @@ func (p *KAGParser) Step(budget *uint64) (KAGEvent, error) {
 				}
 				continue
 			case "endmacro":
-				if !p.conditionActive() {
-					continue
-				}
 				return KAGEvent{}, kagLocationError(token.Location, fmt.Errorf("KAG endmacro without macro"))
 			case "emb":
-				if !p.conditionActive() {
-					continue
-				}
 				expression, ok := token.Tag.Get("exp")
 				if !ok || expression == "" {
 					return KAGEvent{}, kagLocationError(token.Location, fmt.Errorf("KAG emb missing exp"))
@@ -893,7 +874,7 @@ func (p *KAGParser) Step(budget *uint64) (KAGEvent, error) {
 				}
 				return event, nil
 			case "iscript":
-				if token.InlineScript != nil && p.conditionActive() {
+				if token.InlineScript != nil {
 					script := token.InlineScript
 					event := KAGEvent{Kind: KAGEventScript, Token: *token, Script: script.Source}
 					event.Location.Storage = token.Location.Storage
@@ -905,13 +886,11 @@ func (p *KAGParser) Step(budget *uint64) (KAGEvent, error) {
 					return event, nil
 				}
 			}
-			if p.conditionActive() {
-				if _, ok := p.macroDefs[name]; ok {
-					if err := p.pushKAGMacro(token.Tag); err != nil {
-						return KAGEvent{}, kagLocationError(token.Location, err)
-					}
-					continue
+			if _, ok := p.macroDefs[name]; ok {
+				if err := p.pushKAGMacro(token.Tag); err != nil {
+					return KAGEvent{}, kagLocationError(token.Location, err)
 				}
+				continue
 			}
 		}
 		if p.ignoreDepth != 0 {

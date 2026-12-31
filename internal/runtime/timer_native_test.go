@@ -16,7 +16,20 @@ func TestTimerNativeConstructorPropertiesAndEvent(t *testing.T) {
 	owner := session.VM.Objects.New(tjs.CategoryDictionary)
 	ownerValue := tjs.ObjectValue(owner.Ref())
 	calls := 0
-	if err := session.RegisterNative("timerAction", func(_ tjs.Value, _ []tjs.Value) (tjs.Value, error) {
+	var timerValue tjs.Value
+	if err := session.RegisterNative("timerAction", func(_ tjs.Value, args []tjs.Value) (tjs.Value, error) {
+		if len(args) != 1 {
+			t.Fatalf("Timer action arguments = %v, want one event", args)
+		}
+		event, ok := session.VM.Objects.Lookup(args[0].ObjectRef().Object)
+		if !ok || event.Category != tjs.CategoryDictionary {
+			t.Fatalf("Timer action event = %v, want dictionary", args[0])
+		}
+		typ, _ := event.Get("type")
+		target, _ := event.Get("target")
+		if typ.Text() != "onTimer" || target.Kind() != tjs.KindObject || target.ObjectRef().Object != timerValue.ObjectRef().Object {
+			t.Fatalf("Timer action event = (%v, %v), want (onTimer, %v)", typ, target, timerValue)
+		}
 		calls++
 		return tjs.VoidValue, nil
 	}); err != nil {
@@ -47,7 +60,7 @@ func TestTimerNativeConstructorPropertiesAndEvent(t *testing.T) {
 			t.Fatalf("%s: %v", source, err)
 		}
 	}
-	timerValue, err := session.Evaluate("timer")
+	timerValue, err = session.Evaluate("timer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,6 +162,39 @@ func TestTimerNativeForwardsScriptAction(t *testing.T) {
 	}
 	if count.IntegerValue() != 1 {
 		t.Fatalf("script Timer action count = %d, want 1", count.IntegerValue())
+	}
+}
+
+func TestTimerCustomActionCanDisableOrInvalidateItsTarget(t *testing.T) {
+	for _, change := range []string{"event.target.enabled = false;", "invalidate event.target;"} {
+		t.Run(change, func(t *testing.T) {
+			session := NewSession(DefaultServices(), 10_000)
+			defer session.Close()
+			source := `
+var owner = %[];
+global.calls = 0;
+owner.custom = function(event) {
+	if (event.type != "onTimer" || event.target !== global.timer) throw "invalid event";
+	global.calls++;
+	` + change + `
+};
+global.timer = new Timer(owner, "custom");
+global.timer.interval = 10;
+global.timer.enabled = true;
+`
+			if _, err := session.executeSource("<timer-action>", source, false); err != nil {
+				t.Fatal(err)
+			}
+			for _, at := range []uint64{11, 50} {
+				if err := session.Tick(at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := session.Evaluate("global.calls")
+			if err != nil || got.IntegerValue() != 1 {
+				t.Fatalf("Timer calls = %v, %v; want 1", got, err)
+			}
+		})
 	}
 }
 
