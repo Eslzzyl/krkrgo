@@ -360,8 +360,6 @@ func TestLegacyClassCallDoesNotImplicitlyInvokeConstructor(t *testing.T) {
 	}
 }
 
-
-
 func TestLegacyClassMemberRebindsRegisteredClosureToInstance(t *testing.T) {
 	vm := NewVM()
 	_, classID, err := vm.alloc(CategoryClass)
@@ -486,7 +484,7 @@ func TestLegacyClassInstanceNameIsWritable(t *testing.T) {
 	if err := classObject.SetFlags("name", MemberReadOnly); err != nil {
 		t.Fatal(err)
 	}
- 
+
 	instance, err := vm.Construct(class, nil, vmTestHost{}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -527,7 +525,6 @@ func TestLegacyClassUserReadonlyNameIsCopied(t *testing.T) {
 		t.Fatalf("setting user readonly name = %v, want ErrReadOnly", err)
 	}
 }
-
 
 func TestLegacyClassNativeFallbackRequiresInitializedBase(t *testing.T) {
 	vm := NewVM()
@@ -661,7 +658,6 @@ func TestExplicitLegacyClassCallsRepeatButSkipAutomaticDuplicate(t *testing.T) {
 		t.Fatalf("later explicit class-body calls = %d; want 3", calls)
 	}
 }
-
 
 func TestVMTraceAndBudgetObserveEveryExecutedInstruction(t *testing.T) {
 	program, err := compile("trace-budget.tjs", "var x=1; return x;")
@@ -1410,7 +1406,7 @@ func TestLegacyClassMethodsBindPerInstanceThroughInheritedInitialization(t *test
 	}
 	savedMethod := ObjectValue(NewObjectRef(captureContext.ObjectRef().Object, holder.ID))
 	vm.Globals["Holder"] = ObjectValue(holder.Ref())
-	
+
 	body := &DecodedBytecode{Objects: []BytecodeObject{{Code: []int16{126, 119}}}}
 	global := ObjectValue(NewObjectRef(0, 0))
 	vm.Objects.RegisterLegacyClassBodySource(body, 0, base.ObjectRef().Object)

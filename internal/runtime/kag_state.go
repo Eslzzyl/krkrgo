@@ -163,7 +163,6 @@ func restoreKAGMacroFrames(frames []KAGMacroFrameState) ([]kagMacroFrame, error)
 	return restored, nil
 }
 
-
 func cloneKAGScenario(scenario kag.Scenario) kag.Scenario {
 	scenario.Tokens = cloneKAGTokens(scenario.Tokens)
 	scenario.SourceLines = append([]string(nil), scenario.SourceLines...)

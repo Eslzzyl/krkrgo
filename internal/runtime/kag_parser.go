@@ -313,7 +313,6 @@ func (p *KAGParser) resumeLocalMacroFrames() {
 	p.macroCalls = p.macroCalls[:last]
 }
 
-
 func cloneKAGConditionCalls(calls [][]kagCondition) [][]kagCondition {
 	if calls == nil {
 		return nil
