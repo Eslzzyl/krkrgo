@@ -2,9 +2,17 @@ package ffmpeg
 
 import (
 	"runtime"
+	"syscall"
 	"testing"
 	"unsafe"
 )
+
+func testCodecAgain() int32 {
+	if runtime.GOOS == "windows" {
+		return -11 // AVERROR(EAGAIN) from the Windows FFmpeg DLL.
+	}
+	return -int32(syscall.EAGAIN)
+}
 
 func TestQueueVideoFrameRetainsEarliestPendingFrames(t *testing.T) {
 	decoder := &Decoder{}
@@ -29,7 +37,7 @@ func TestDecodePacketRetriesWhenSendReturnsAgain(t *testing.T) {
 	decoder.api.avcodecSendPacket = func(uintptr, uintptr) int32 {
 		sendCalls++
 		if sendCalls == 1 {
-			return avErrorAgain
+			return testCodecAgain()
 		}
 		return 0
 	}
@@ -39,7 +47,7 @@ func TestDecodePacketRetriesWhenSendReturnsAgain(t *testing.T) {
 			*sample = 0.25
 			return 0
 		}
-		return avErrorAgain
+		return testCodecAgain()
 	}
 
 	if err := decoder.decodePacket(state); err != nil {
@@ -61,7 +69,7 @@ func TestDrainRetriesNullPacketAfterEAGAIN(t *testing.T) {
 	decoder.api.avcodecSendPacket = func(uintptr, uintptr) int32 {
 		sendCalls++
 		if sendCalls == 1 {
-			return avErrorAgain
+			return testCodecAgain()
 		}
 		return 0
 	}
@@ -72,7 +80,7 @@ func TestDrainRetriesNullPacketAfterEAGAIN(t *testing.T) {
 			*sample = 0.25
 			return 0
 		case 2:
-			return avErrorAgain
+			return testCodecAgain()
 		case 3:
 			*sample = 0.5
 			return 0
@@ -104,7 +112,7 @@ func TestReceiveFramesCoalescesOversizedAudioBurst(t *testing.T) {
 	decoder.api.avcodecReceiveFrame = func(uintptr, uintptr) int32 {
 		receiveCalls++
 		if receiveCalls > blocks {
-			return avErrorAgain
+			return testCodecAgain()
 		}
 		*sample = float32(receiveCalls)
 		return 0
