@@ -22,8 +22,9 @@ type imageLookupBatch struct {
 }
 
 type imageLookupEntry struct {
-	identity, resolved string
-	versions           assets.GraphicArchiveVersions
+	identity string
+	files    layerArchiveImages
+	versions assets.GraphicArchiveVersions
 }
 
 func (b *imageLookupBatch) end() {

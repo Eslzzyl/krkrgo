@@ -1385,13 +1385,53 @@ func (l *Layer) affineCopyPixelsFace(source []byte, sourceWidth, sourceHeight, s
 		source, sourceWidth, sleft, stop = snapshot, swidth, 0, 0
 	}
 
-	sourceStride := int64(sourceWidth)
-	nearest := filter == 0
+	scan := affineScan{
+		source: source, target: l.RGBA,
+		sourceWidth: sourceWidth, sourceHeight: sourceHeight, targetWidth: deviceWidth,
+		sleft: sleft, stop: stop, swidth: swidth, sheight: sheight,
+		left: outLeft, right: outRight, top: outTop,
+		matrix: matrix, determinant: determinant,
+		nearest: filter == 0, face: face, holdAlpha: holdAlpha,
+	}
+	// The source is read-only here, including when it was snapshotted from
+	// the destination. Each worker mutates a separate destination strip.
+	rows, columns := int(outBottom-outTop), int(outRight-outLeft)
+	const minParallelPixels = 128 * 1024
+	if scan.nearest || rows < max(16, (minParallelPixels+columns-1)/columns) {
+		scan.renderRows(0, rows)
+	} else {
+		work := scan
+		parallelRows(rows, 1, work.renderRows)
+	}
+	return nil
+}
+
+type affineScan struct {
+	source, target                         []byte
+	sourceWidth, sourceHeight, targetWidth int32
+	sleft, stop, swidth, sheight           int32
+	left, right, top                       int64
+	matrix                                 [6]float64
+	determinant                            float64
+	nearest, holdAlpha                     bool
+	face                                   int32
+}
+
+func (s *affineScan) renderRows(start, end int) {
+	a, b, c, d, tx, ty := s.matrix[0], s.matrix[1], s.matrix[2], s.matrix[3], s.matrix[4], s.matrix[5]
+	determinant := s.determinant
+	source, target := s.source, s.target
+	sleft, stop, swidth, sheight := s.sleft, s.stop, s.swidth, s.sheight
+	sourceWidthF, sourceHeightF := float64(swidth), float64(sheight)
+	sourceStride := int64(s.sourceWidth)
+	lastSourceRow := int64(s.sourceHeight) - 1
+	nearest, face, holdAlpha := s.nearest, s.face, s.holdAlpha
 	premultipliedBilinear := !(face == layerFaceOpaque && holdAlpha)
 	lastColumn, lastRow := int64(sleft+swidth-1), int64(stop+sheight-1)
-	for y := outTop; y < outBottom; y++ {
+	outLeft, outRight := s.left, s.right
+	for y := s.top + int64(start); y < s.top+int64(end); y++ {
 		dy := float64(y) - ty
-		rowOffset := (y*int64(deviceWidth) + outLeft) * 4
+		rowOffset := (y*int64(s.targetWidth) + outLeft) * 4
 		for x := outLeft; x < outRight; x++ {
 			dx := float64(x) - tx
 			u := (dx*d - dy*c) / determinant
@@ -1414,7 +1454,7 @@ func (l *Layer) affineCopyPixelsFace(source []byte, sourceWidth, sourceHeight, s
 					row = int64(sheight) - 1
 				}
 				si := ((int64(stop)+row)*sourceStride + int64(sleft) + column) * 4
-				copyPixelForFace(l.RGBA[di:di+4], source[si:si+4], face, holdAlpha)
+				copyPixelForFace(target[di:di+4], source[si:si+4], face, holdAlpha)
 				continue
 			}
 			sx := float64(sleft) + u
@@ -1451,21 +1491,20 @@ func (l *Layer) affineCopyPixelsFace(source []byte, sourceWidth, sourceHeight, s
 			// The neighbouring taps stay inside the source image so sampling
 			// the last row or column cannot read past the plane.
 			nextColumn, nextRow := minColumn+1, minRow+1
-			if nextColumn > int64(sourceWidth)-1 {
-				nextColumn = int64(sourceWidth) - 1
+			if nextColumn >= sourceStride {
+				nextColumn = sourceStride - 1
 			}
-			if nextRow > int64(sourceHeight)-1 {
-				nextRow = int64(sourceHeight) - 1
+			if nextRow > lastSourceRow {
+				nextRow = lastSourceRow
 			}
 			topLeft := (minRow*sourceStride + minColumn) * 4
 			topRight := (minRow*sourceStride + nextColumn) * 4
 			bottomLeft := (nextRow*sourceStride + minColumn) * 4
 			bottomRight := (nextRow*sourceStride + nextColumn) * 4
 			pixel := bilinearRGBA(source, topLeft, topRight, bottomLeft, bottomRight, fx, fy, premultipliedBilinear)
-			copyPixelForFace(l.RGBA[di:di+4], pixel[:], face, holdAlpha)
+			copyPixelForFace(target[di:di+4], pixel[:], face, holdAlpha)
 		}
 	}
-	return nil
 }
 
 func (l *Layer) DoGrayScale() error {

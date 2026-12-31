@@ -716,6 +716,20 @@ func TestVMReexecutesMutatedProgramCode(t *testing.T) {
 	}
 }
 
+func TestVMRejectsInvalidProgramTargets(t *testing.T) {
+	for _, op := range []Op{
+		{Code: OpJump, Target: 2},
+		{Code: OpJumpUnless, Target: -1},
+		{Code: OpTry, Target: -1, Finally: 2},
+		{Code: OpUnwind, Operator: "jump", Target: 2},
+	} {
+		p := Program{Registers: 1, Code: []Instruction{{Op: op}}}
+		if _, err := NewVM().Execute(&p, nil, nil); err == nil || !strings.Contains(err.Error(), "invalid TJS program") {
+			t.Fatalf("Execute with invalid %s target: %v", op.Code, err)
+		}
+	}
+}
+
 func TestVMVoidFunctionGuardDoesNotInvoke(t *testing.T) {
 	vm := NewVM()
 	program, err := compile("void-function-guard.tjs", `
@@ -2127,6 +2141,24 @@ func TestVMClosuresCaptureAndMutateLexicalBindings(t *testing.T) {
 	got := executeVMSource(t, "function outer(){var x=1; return function(){x++; return x;};} var f=outer(); f(); return f();")
 	if n, _ := got.Int(); n != 3 {
 		t.Fatalf("closure value = %v, want 3", got)
+	}
+}
+
+func TestVMClosureSeesLaterDeclarationsInItsBlock(t *testing.T) {
+	got := executeVMSource(t, `
+function counter(start) {
+	var next;
+	{
+		next = function() { return ++value; };
+		var value = start;
+	}
+	return next;
+}
+var a = counter(10), b = counter(20);
+return [a(), b(), a()].join("|");
+`)
+	if got.Text() != "11|21|12" {
+		t.Fatalf("closure counters = %q, want 11|21|12", got.Text())
 	}
 }
 

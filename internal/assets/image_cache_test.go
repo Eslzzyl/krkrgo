@@ -137,11 +137,11 @@ func TestGraphicArchiveProbeDoesNotReadImageDependencies(t *testing.T) {
 	lookup := storage.NewGraphicArchiveLookup()
 	for _, names := range candidates {
 		before := reads
-		name, _, found, eligible := lookup.Probe(names, true)
-		if !eligible || !found || name != names[1] || reads != before {
-			t.Fatalf("probe %v = %q, found=%v eligible=%v, reads=%d", names, name, found, eligible, reads-before)
+		file, eligible := lookup.Probe(names, true)
+		if !eligible || file.Name != names[1] || reads != before {
+			t.Fatalf("probe %v = %q, eligible=%v, reads=%d", names, file.Name, eligible, reads-before)
 		}
-		_, data, err := storage.ReadFirstExisting(names)
+		data, err := file.Read()
 		if err != nil || string(data) != names[1] {
 			t.Fatalf("read %v = %q, err=%v", names, data, err)
 		}
@@ -152,8 +152,8 @@ func TestGraphicArchiveProbeDoesNotReadImageDependencies(t *testing.T) {
 	before := reads
 	lookup = storage.NewGraphicArchiveLookup()
 	for _, names := range candidates {
-		if _, _, found, eligible := lookup.Probe(names, true); !found || !eligible {
-			t.Fatalf("warm probe %v: found=%v eligible=%v", names, found, eligible)
+		if file, eligible := lookup.Probe(names, true); file.Name != names[1] || !eligible {
+			t.Fatalf("warm probe %v = %q, eligible=%v", names, file.Name, eligible)
 		}
 	}
 	if reads != before {
@@ -163,7 +163,7 @@ func TestGraphicArchiveProbeDoesNotReadImageDependencies(t *testing.T) {
 		t.Fatal(err)
 	}
 	lookup = storage.NewGraphicArchiveLookup()
-	if _, _, _, eligible := lookup.Probe(candidates[1], true); eligible {
+	if _, eligible := lookup.Probe(candidates[1], true); eligible {
 		t.Fatal("probe accepted a newly created loose sidecar")
 	}
 }

@@ -55,13 +55,28 @@ func (s *Storage) NewGraphicArchiveLookup() GraphicArchiveLookup {
 	return GraphicArchiveLookup{storage: s}
 }
 
+// GraphicArchiveFile identifies a dependency resolved by Probe. The zero value
+// denotes an absent dependency.
+type GraphicArchiveFile struct {
+	Name, Version string
+	archive       *Archive
+	member        string
+}
+
+func (f GraphicArchiveFile) Read() ([]byte, error) {
+	if f.archive == nil {
+		return nil, ErrNotFound
+	}
+	return f.archive.Read(f.member)
+}
+
 // Probe resolves image candidates without reading their bytes. Absent
 // candidates and unprotected members of stable local archives are eligible.
 // first selects ReadFirstExisting's candidate ordering rather than Read's.
-func (l *GraphicArchiveLookup) Probe(names []string, first bool) (resolved, version string, found, eligible bool) {
+func (l *GraphicArchiveLookup) Probe(names []string, first bool) (file GraphicArchiveFile, eligible bool) {
 	s := l.storage
 	if s == nil || s.backend != nil || len(names) == 0 {
-		return "", "", false, false
+		return GraphicArchiveFile{}, false
 	}
 	probe := func(index int, member string) bool {
 		if index < 0 || index >= len(s.Archives) {
@@ -88,44 +103,47 @@ func (l *GraphicArchiveLookup) Probe(names []string, first bool) (resolved, vers
 			}
 			l.revisions[archive] = revision
 		}
-		version = fmt.Sprintf("%d:%s:%d:%d", index, member, revision.size, revision.modified)
+		file.archive, file.member = archive, member
+		file.Version = fmt.Sprintf("%d:%s:%d:%d", index, member, revision.size, revision.modified)
 		return true
 	}
 	if first && len(s.searchPaths) > 0 {
 		name, _, hit, fallback, err := s.readFirstLooseExistingWithSearchPaths(names, probe, &l.search)
 		if err != nil {
-			return "", "", false, false
+			return GraphicArchiveFile{}, false
 		}
 		if hit {
-			return name, version, true, true
+			file.Name = name
+			return file, true
 		}
 		if !fallback {
-			return "", "", false, true
+			return GraphicArchiveFile{}, true
 		}
 	}
 	for _, name := range names {
 		normalized, err := s.normalize(name, false)
 		if err != nil {
-			return "", "", false, false
+			return GraphicArchiveFile{}, false
 		}
 		located, err := s.resolve(normalized, &l.search)
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
 		if err != nil {
-			return "", "", false, false
+			return GraphicArchiveFile{}, false
 		}
 		loose, err := s.loosePathWithLookup(located, &l.search)
 		if err != nil || loose != "" {
-			return "", "", false, false
+			return GraphicArchiveFile{}, false
 		}
 		index, member, ok := s.archiveLocation(located)
 		if !ok || !probe(index, member) {
-			return "", "", false, false
+			return GraphicArchiveFile{}, false
 		}
-		return name, version, true, true
+		file.Name = name
+		return file, true
 	}
-	return "", "", false, true
+	return GraphicArchiveFile{}, true
 }
 
 // GraphicCacheKey identifies one fully processed graphic request.

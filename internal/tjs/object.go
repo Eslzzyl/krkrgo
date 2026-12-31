@@ -1,14 +1,14 @@
 package tjs
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"unicode/utf16"
-	"unicode/utf8"
 )
 
 // ObjectCategory identifies the engine-side dispatch object implementation.
@@ -171,28 +171,25 @@ func memberKey(units UTF16) string {
 	return string(b)
 }
 
-// memberKeyString converts a Go string name directly to the binary UTF-16 key
-// representation used by memberKey. Like ranging over a string, invalid UTF-8
-// bytes decode as one RuneError each.
 func memberKeyString(name string) string {
-	var key strings.Builder
-	key.Grow(len(name) * 2)
-	for len(name) > 0 {
-		r, size := utf8.DecodeRuneInString(name)
-		name = name[size:]
+	var key [64]byte
+	return string(appendMemberKeyString(key[:0], name))
+}
+
+// appendMemberKeyString encodes the same UTF-16 units as UTF16FromString.
+// Lookups can use a stack buffer because the key is never stored in the map.
+func appendMemberKeyString(key []byte, name string) []byte {
+	key = slices.Grow(key, len(name)*2)
+	for _, r := range name {
 		if r <= 0xffff {
-			unit := uint16(r)
-			key.WriteByte(byte(unit))
-			key.WriteByte(byte(unit >> 8))
-			continue
+			key = binary.LittleEndian.AppendUint16(key, uint16(r))
+		} else {
+			high, low := utf16.EncodeRune(r)
+			key = binary.LittleEndian.AppendUint16(key, uint16(high))
+			key = binary.LittleEndian.AppendUint16(key, uint16(low))
 		}
-		high, low := utf16.EncodeRune(r)
-		key.WriteByte(byte(high))
-		key.WriteByte(byte(high >> 8))
-		key.WriteByte(byte(low))
-		key.WriteByte(byte(low >> 8))
 	}
-	return key.String()
+	return key
 }
 
 func (o *Object) Set(name string, value Value) error { return o.SetString(name, value) }
@@ -328,19 +325,26 @@ func (o *Object) changeFlagsLocked(k string, set, clear uint32) {
 
 func (o *Object) Get(name string) (Value, bool) { return o.GetString(name) }
 func (o *Object) GetString(name string) (Value, bool) {
+	m, ok := o.getStringMember(name)
+	return m.value, ok
+}
+
+func (o *Object) getStringMember(name string) (member, bool) {
 	if o == nil {
-		return Value{}, false
+		return member{}, false
 	}
+	var scratch [64]byte
+	key := appendMemberKeyString(scratch[:0], name)
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	if !o.valid {
-		return Value{}, false
+		return member{}, false
 	}
-	m, ok := o.members[memberKeyString(name)]
+	m, ok := o.members[string(key)]
 	if !ok || !m.valid {
-		return Value{}, false
+		return member{}, false
 	}
-	return m.value, true
+	return m, true
 }
 func (o *Object) GetUnits(key UTF16) (Value, bool) {
 	if o == nil {

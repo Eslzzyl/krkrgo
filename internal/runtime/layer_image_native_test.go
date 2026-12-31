@@ -3,6 +3,7 @@ package runtime
 import (
 	"math"
 	"math/rand/v2"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"testing"
@@ -1019,6 +1020,33 @@ func TestLayerAffineCopyClampsInterpolationTapsToPlane(t *testing.T) {
 	}
 	if got := [4]byte{destination.RGBA[0], destination.RGBA[1], destination.RGBA[2], destination.RGBA[3]}; got != [4]byte{0x20, 0x40, 0x60, 0xff} {
 		t.Fatalf("corner pixel = %v, want [32 64 96 255]", got)
+	}
+}
+
+func TestLayerAffineCopyParallelSelfCopyPreservesPixels(t *testing.T) {
+	const width, height = 512, 384
+	pixels := make([]byte, width*height*4)
+	for i := range pixels {
+		pixels[i] = byte(i*73 + i/17)
+	}
+	matrix := [6]float64{0.97, 0.02, -0.01, 0.96, 9.3, 12.5}
+	original := goruntime.GOMAXPROCS(1)
+	defer goruntime.GOMAXPROCS(original)
+	draw := func() []byte {
+		l := &Layer{Type: LayerAlpha, ImageWidth: width, ImageHeight: height, RGBA: slices.Clone(pixels)}
+		if err := l.affineCopyPixels(l.RGBA, width, height, 0, 0, width, height, matrix, 1, false); err != nil {
+			t.Fatal(err)
+		}
+		return l.RGBA
+	}
+	want := draw()
+	goruntime.GOMAXPROCS(4)
+	if got := draw(); !slices.Equal(got, want) {
+		for i := range got {
+			if got[i] != want[i] {
+				t.Fatalf("parallel affine self-copy byte %d = %d, serial = %d", i, got[i], want[i])
+			}
+		}
 	}
 }
 

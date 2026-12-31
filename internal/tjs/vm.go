@@ -232,6 +232,18 @@ type vmFrame struct {
 	functionObject ObjectID
 }
 
+func (f *vmFrame) writableScope(index int) map[string]Value {
+	if f.scopes[index] == nil {
+		f.scopes[index] = make(map[string]Value)
+	}
+	return f.scopes[index]
+}
+
+type vmFrameScratch struct {
+	registers  []Value
+	parameters map[string]Value
+}
+
 type vmTraceFrame struct {
 	storage      string
 	line         uint64
@@ -293,7 +305,7 @@ type VM struct {
 	legacyClassBodyDepth               int
 	legacyConstructorDepth             int
 	idOrder                            []ObjectID
-	registerScratch                    []Value
+	frameScratch                       [16]vmFrameScratch
 	inlineEvalPrograms                 map[string]*Program
 	gcSeen                             gcMarks
 	gcPending                          []ObjectID
@@ -569,7 +581,8 @@ func (v *VM) lookupClassMemberWithRuntimeMode(classID ObjectID, name string, dep
 	if err != nil {
 		return VoidValue, false, err
 	}
-	if value, ok := classObject.Get(name); ok {
+	if member, ok := classObject.getStringMember(name); ok {
+		value := member.value
 		meta := v.meta[classID]
 		if classCall && meta != nil && meta.legacyClassInitializing && meta.class != nil && meta.class.Name == name {
 			if memberID, memberErr := v.handle(value); memberErr == nil && v.meta[memberID] != nil && v.meta[memberID].category == CategoryFunction {
@@ -579,7 +592,7 @@ func (v *VM) lookupClassMemberWithRuntimeMode(classID ObjectID, name string, dep
 		if !skipStatic {
 			return value, true, nil
 		}
-		if _, memberFlags, direct := hasDirect(classObject, UTF16FromString(name)); direct && memberFlags&StaticMember != 0 {
+		if member.flags&StaticMember != 0 {
 			// A member marked static by Scripts.propSet is not inherited by
 			// instances; fall through to the superclass chain.
 		} else if memberID, memberErr := v.handle(value); memberErr != nil || v.meta[memberID] == nil || !v.meta[memberID].nativeStatic {
@@ -2300,7 +2313,7 @@ func (v *VM) deleteName(f *vmFrame, name string) (bool, error) {
 func (v *VM) storeName(f *vmFrame, name string, x Value, declare, raw bool, h Host, b *uint64) error {
 	if declare {
 		if len(f.scopes) > 0 {
-			f.scopes[len(f.scopes)-1][name] = x
+			f.writableScope(len(f.scopes) - 1)[name] = x
 			return nil
 		}
 		return v.setMemberString(f.context, name, x)
@@ -3122,18 +3135,32 @@ func (v *VM) run(p *Program, h Host, b *uint64, f vmFrame) (Value, error) {
 		v.traceStack = v.traceStack[:traceFrame]
 	}()
 	var r []Value
-	if v.depth == 1 && cap(v.registerScratch) >= p.Registers {
-		r = v.registerScratch[:p.Registers]
+	var scratch *vmFrameScratch
+	if v.depth <= len(v.frameScratch) {
+		scratch = &v.frameScratch[v.depth-1]
+	}
+	// Only frames at different depths coexist. Reuse ordinary register files
+	// while leaving large programs' buffers to the allocator.
+	if scratch != nil && p.Registers <= 1024 {
+		if cap(scratch.registers) < p.Registers {
+			scratch.registers = make([]Value, p.Registers)
+		}
+		r = scratch.registers[:p.Registers]
 	} else {
 		r = make([]Value, p.Registers)
-		if v.depth == 1 {
-			v.registerScratch = r
-		}
 	}
 	rootDepth := len(v.frameRoots)
 	v.frameRoots = append(v.frameRoots, vmFrameRoots{registers: r, frame: &f, host: h})
 	defer func() {
 		clear(r)
+		if scratch != nil {
+			if len(f.parameters) > 32 {
+				scratch.parameters = nil
+			} else if f.parameters != nil {
+				clear(f.parameters)
+				scratch.parameters = f.parameters
+			}
+		}
 		v.frameRoots[rootDepth] = vmFrameRoots{}
 		v.frameRoots = v.frameRoots[:rootDepth]
 	}()
@@ -3275,6 +3302,9 @@ func (v *VM) run(p *Program, h Host, b *uint64, f vmFrame) (Value, error) {
 				if e == nil {
 					e = v.storeName(&f, op.Name, x, true, false, h, b)
 					if e == nil {
+						if f.parameters == nil && scratch != nil {
+							f.parameters = scratch.parameters
+						}
 						if f.parameters == nil {
 							f.parameters = make(map[string]Value)
 						}
@@ -3709,6 +3739,11 @@ func (v *VM) run(p *Program, h Host, b *uint64, f vmFrame) (Value, error) {
 					if lexicalContext == 0 {
 						lexicalContext = f.context
 					}
+					// Share every active scope, including blocks whose first
+					// declaration occurs after the closure is created.
+					for i := range f.scopes {
+						f.writableScope(i)
+					}
 					functionValue, _, er := v.newFunctionValue(*function, f.scopes, f.withs, lexicalContext)
 					e = er
 					if e == nil {
@@ -3867,7 +3902,7 @@ func (v *VM) run(p *Program, h Host, b *uint64, f vmFrame) (Value, error) {
 				ip = op.Target
 			}
 		case OpEnterScope:
-			f.scopes = append(f.scopes, make(map[string]Value))
+			f.scopes = append(f.scopes, nil)
 		case OpLeaveScope:
 			if len(f.scopes) == 0 {
 				e = errors.New("TJS scope stack underflow")

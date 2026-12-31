@@ -122,12 +122,9 @@ func decodeTLG5(data []byte) (Image, error) {
 	if blocks > uint64(len(data)/4) {
 		return Image{}, tlgMalformed("invalid TLG5 block count")
 	}
-	blockSizes := make([]uint32, int(blocks))
-	for i := range blockSizes {
-		blockSizes[i], err = r.u32()
-		if err != nil {
-			return Image{}, err
-		}
+	blockSizes, err := r.takeU64(blocks * 4)
+	if err != nil {
+		return Image{}, err
 	}
 
 	width64 := uint64(width)
@@ -141,8 +138,10 @@ func decodeTLG5(data []byte) (Image, error) {
 		return Image{}, fmt.Errorf("%w: TLG5 output exceeds addressable memory", ErrLimit)
 	}
 	image := Image{Width: width, Height: height, RGBA: make([]byte, int(pixelBytes64))}
-	prev := make([]byte, lineBytes)
-	cur := make([]byte, lineBytes)
+	// The initial row can read its own zero-initialized pixels as the upper
+	// neighbor. Later rows reference the already reconstructed output above.
+	prev := image.RGBA[:lineBytes]
+	var unpacked [4][]byte
 	var dict [4096]byte
 	dictPos := 0
 
@@ -157,9 +156,9 @@ func decodeTLG5(data []byte) (Image, error) {
 			return Image{}, fmt.Errorf("%w: TLG5 block buffers exceed memory limit", ErrLimit)
 		}
 		size := int(size64)
-		planes := make([][]byte, int(channels))
+		var planes [4][]byte
 		blockStart := r.pos
-		for c := range planes {
+		for c := range int(channels) {
 			mode, e := r.u8()
 			if e != nil {
 				return Image{}, e
@@ -177,7 +176,10 @@ func decodeTLG5(data []byte) (Image, error) {
 				if uint64(packed) > size64+10 {
 					return Image{}, fmt.Errorf("%w: TLG5 compressed plane exceeds decoder buffer", ErrLimit)
 				}
-				planes[c] = make([]byte, size)
+				if cap(unpacked[c]) < size {
+					unpacked[c] = make([]byte, size)
+				}
+				planes[c] = unpacked[c][:size]
 				if e := decodeTLG5Slide(planes[c], plane, &dict, &dictPos); e != nil {
 					return Image{}, e
 				}
@@ -190,42 +192,32 @@ func decodeTLG5(data []byte) (Image, error) {
 				return Image{}, unsupported(fmt.Sprintf("TLG5 plane encoding %d", mode))
 			}
 		}
-		if uint64(r.pos-blockStart) != uint64(blockSizes[block]) {
+		if uint64(r.pos-blockStart) != uint64(binary.LittleEndian.Uint32(blockSizes[block*4:])) {
 			return Image{}, tlgMalformed("TLG5 block size mismatch")
 		}
 
-		for y := uint64(0); y < rows; y++ {
-			var pc [4]byte
-			for x := uint64(0); x < width64; x++ {
-				i := int(y*width64 + x)
-				b := planes[0][i]
-				g := planes[1][i]
-				rv := planes[2][i]
-				b += g
-				rv += g
-				pc[0] += b
-				pc[1] += g
-				pc[2] += rv
-				px := int(x) * 4
-				cur[px] = pc[0] + prev[px]
-				cur[px+1] = pc[1] + prev[px+1]
-				cur[px+2] = pc[2] + prev[px+2]
+		for y := range int(rows) {
+			i := y * int(width)
+			start := (int(top) + y) * lineBytes
+			row := image.RGBA[start : start+lineBytes]
+			var red, green, blue, alpha byte
+			for x, delta := range planes[1][i : i+int(width)] {
+				red += planes[2][i+x] + delta
+				green += delta
+				blue += planes[0][i+x] + delta
+				p := x * 4
+				dst, upper := row[p:p+4], prev[p:p+4]
+				dst[0] = red + upper[0]
+				dst[1] = green + upper[1]
+				dst[2] = blue + upper[2]
 				if channels == 4 {
-					pc[3] += planes[3][i]
-					cur[px+3] = pc[3] + prev[px+3]
+					alpha += planes[3][i+x]
+					dst[3] = alpha + upper[3]
 				} else {
-					cur[px+3] = 0xff
+					dst[3] = 0xff
 				}
-				out := (int(top+y)*int(width) + int(x)) * 4
-				image.RGBA[out] = cur[px+2]
-				image.RGBA[out+1] = cur[px+1]
-				image.RGBA[out+2] = cur[px]
-				image.RGBA[out+3] = cur[px+3]
 			}
-			prev, cur = cur, prev
-			for i := range cur {
-				cur[i] = 0
-			}
+			prev = row
 		}
 	}
 	if r.pos != len(r.data) {

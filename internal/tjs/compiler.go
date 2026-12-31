@@ -197,38 +197,32 @@ func (p Program) Validate() error {
 		}
 		return nil
 	}
-	for i, in := range p.Code {
-		op := in.Op
-		if op.Code == OpFunction && op.function() == nil {
-			return invalid(i, "nil function descriptor")
-		}
-		if op.Code == OpClass && op.class() == nil {
-			return invalid(i, "nil class descriptor")
-		}
-		if op.Code == OpProperty && op.property() == nil {
-			return invalid(i, "nil property descriptor")
-		}
-		if (op.Code == OpJump || op.Code == OpJumpUnless) && (op.Target < 0 || op.Target > len(p.Code)) {
-			return invalid(i, "invalid TJS branch target %d", op.Target)
-		}
-		if op.Code == OpTry {
-			if op.Target < -1 || op.Target > len(p.Code) || op.Finally < -1 || op.Finally > len(p.Code) {
-				return invalid(i, "invalid TJS try target")
-			}
-		}
-		if op.Code == OpUnwind && op.Operator == "jump" && (op.Target < 0 || op.Target > len(p.Code)) {
-			return invalid(i, "invalid TJS unwind target %d", op.Target)
-		}
+	for i := range p.Code {
+		op := &p.Code[i].Op
 		check := func(r int, what string) error { return register(i, r, what) }
-		if op.Code == OpClass {
-			for _, r := range op.items() {
-				if e := check(r, "class base"); e != nil {
-					return e
+		switch op.Code {
+		case OpFunction, OpClass, OpProperty:
+			switch op.Code {
+			case OpFunction:
+				if op.function() == nil {
+					return invalid(i, "nil function descriptor")
+				}
+			case OpClass:
+				if op.class() == nil {
+					return invalid(i, "nil class descriptor")
+				}
+				for _, r := range op.items() {
+					if e := check(r, "class base"); e != nil {
+						return e
+					}
+				}
+			case OpProperty:
+				if op.property() == nil {
+					return invalid(i, "nil property descriptor")
 				}
 			}
-		}
-		switch op.Code {
-		case OpConstant, OpLoad, OpDeleteName, OpFunction, OpClass, OpProperty, OpWith:
+			fallthrough
+		case OpConstant, OpLoad, OpDeleteName, OpWith:
 			if e := check(op.Out, "output"); e != nil {
 				return e
 			}
@@ -350,9 +344,25 @@ func (p Program) Validate() error {
 			if e := check(op.Input, "input"); e != nil {
 				return e
 			}
-		case OpEval, OpJumpUnless, OpThrow, OpReturn:
+		case OpJump, OpJumpUnless:
+			if op.Target < 0 || op.Target > len(p.Code) {
+				return invalid(i, "invalid TJS branch target %d", op.Target)
+			}
+			if op.Code == OpJump {
+				break
+			}
+			fallthrough
+		case OpEval, OpThrow, OpReturn:
 			if e := check(op.Input, "input"); e != nil {
 				return e
+			}
+		case OpTry:
+			if op.Target < -1 || op.Target > len(p.Code) || op.Finally < -1 || op.Finally > len(p.Code) {
+				return invalid(i, "invalid TJS try target")
+			}
+		case OpUnwind:
+			if op.Operator == "jump" && (op.Target < 0 || op.Target > len(p.Code)) {
+				return invalid(i, "invalid TJS unwind target %d", op.Target)
 			}
 		}
 	}

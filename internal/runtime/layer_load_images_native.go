@@ -204,12 +204,19 @@ func (l *layerImageOverlayLookup) absent(candidates []string) bool {
 	return true
 }
 
-func (s *Services) layerImageArchiveCacheKey(name string, key uint32) (assets.GraphicCacheKey, string, bool) {
+type layerArchiveImages struct {
+	main, mask, province assets.GraphicArchiveFile
+}
+
+func (s *Services) layerImageArchiveCacheKey(name string, key uint32) (assets.GraphicCacheKey, layerArchiveImages, bool) {
+	if _, lzfs := lzfsStorageSource(name); lzfs || isVarStorage(name) || s.Storage == nil {
+		return assets.GraphicCacheKey{}, layerArchiveImages{}, false
+	}
 	batch := s.activeImageLookupBatch(name)
 	if batch != nil {
 		if entry, ok := batch.entries[name]; ok {
 			if entry.versions.Unchanged() {
-				return assets.GraphicCacheKey{Name: entry.identity, ColorKey: key}, entry.resolved, true
+				return assets.GraphicCacheKey{Name: entry.identity, ColorKey: key}, entry.files, true
 			}
 			batch.disable()
 			batch = nil
@@ -218,32 +225,35 @@ func (s *Services) layerImageArchiveCacheKey(name string, key uint32) (assets.Gr
 	return s.probeLayerImageArchive(name, key, batch)
 }
 
-func (s *Services) probeLayerImageArchive(name string, key uint32, batch *imageLookupBatch) (assets.GraphicCacheKey, string, bool) {
+func (s *Services) probeLayerImageArchive(name string, key uint32, batch *imageLookupBatch) (assets.GraphicCacheKey, layerArchiveImages, bool) {
 	overlay := s.layerImageOverlay()
 	main := layerImageMainCandidates(name)
 	if !overlay.absent(main) {
-		return assets.GraphicCacheKey{}, "", false
+		return assets.GraphicCacheKey{}, layerArchiveImages{}, false
 	}
 	lookup := s.Storage.NewGraphicArchiveLookup()
-	resolved, mainVersion, found, eligible := lookup.Probe(main, extractStorageExt(name) == "")
-	if !eligible || !found || !supportedLayerImageExtension(strings.ToLower(extractStorageExt(resolved))) {
-		return assets.GraphicCacheKey{}, "", false
+	file, eligible := lookup.Probe(main, extractStorageExt(name) == "")
+	if !eligible || !supportedLayerImageExtension(strings.ToLower(extractStorageExt(file.Name))) {
+		return assets.GraphicCacheKey{}, layerArchiveImages{}, false
 	}
-	mask := layerImageSidecarCandidates(resolved, "_m")
-	province := layerImageSidecarCandidates(resolved, "_p")
+	mask := layerImageSidecarCandidates(file.Name, "_m")
+	province := layerImageSidecarCandidates(file.Name, "_p")
 	if !overlay.absent(mask) || !overlay.absent(province) {
-		return assets.GraphicCacheKey{}, "", false
+		return assets.GraphicCacheKey{}, layerArchiveImages{}, false
 	}
-	_, maskVersion, _, maskEligible := lookup.Probe(mask, true)
-	_, provinceVersion, _, provinceEligible := lookup.Probe(province, true)
-	if !maskEligible || !provinceEligible {
-		return assets.GraphicCacheKey{}, "", false
+	maskFile, maskEligible := lookup.Probe(mask, true)
+	provinceFile, provinceEligible := lookup.Probe(province, true)
+	if !maskEligible || !provinceEligible ||
+		maskFile.Name != "" && !supportedLayerImageExtension(strings.ToLower(extractStorageExt(maskFile.Name))) ||
+		provinceFile.Name != "" && !supportedLayerImageExtension(strings.ToLower(extractStorageExt(provinceFile.Name))) {
+		return assets.GraphicCacheKey{}, layerArchiveImages{}, false
 	}
-	identity := fmt.Sprintf("%q:%q:%q:%q:%q", name, resolved, mainVersion, maskVersion, provinceVersion)
+	files := layerArchiveImages{main: file, mask: maskFile, province: provinceFile}
+	identity := fmt.Sprintf("%q:%q:%q:%q:%q", name, file.Name, file.Version, maskFile.Version, provinceFile.Version)
 	if batch != nil && len(batch.entries) < 256 && batch.watch.unchanged() {
-		batch.entries[name] = imageLookupEntry{identity: identity, resolved: resolved, versions: lookup.Versions()}
+		batch.entries[name] = imageLookupEntry{identity: identity, files: files, versions: lookup.Versions()}
 	}
-	return assets.GraphicCacheKey{Name: identity, ColorKey: key}, resolved, true
+	return assets.GraphicCacheKey{Name: identity, ColorKey: key}, files, true
 }
 
 func layerImageIndexedFormat(data []byte) bool {
@@ -388,22 +398,24 @@ func (s *Services) layerLoadImages(vm *tjs.VM, layer *Layer, id tjs.ObjectID, ar
 	stallTrace := StallTraceEnabled()
 	var colorKeyTime, maskTime, provinceTime, metadataTime, commitTime time.Duration
 	readStarted := time.Now()
-	var cacheKey assets.GraphicCacheKey
+	cacheKey, files, cacheEligible := s.layerImageArchiveCacheKey(name, key)
+	resolvedName := files.main.Name
 	var cached assets.GraphicCacheEntry
 	var cacheHit bool
-	cacheKey, resolvedName, cacheEligible := s.layerImageArchiveCacheKey(name, key)
-	if cacheEligible {
-		cached, cacheHit = s.Storage.GraphicCacheGet(cacheKey)
-	}
 	var data []byte
 	var err error
 	var overlay layerImageOverlayLookup
-	if !cacheHit {
+	if cacheEligible {
+		cached, cacheHit = s.Storage.GraphicCacheGet(cacheKey)
+		if !cacheHit {
+			data, err = files.main.Read()
+		}
+	} else {
 		overlay = s.layerImageOverlay()
 		resolvedName, data, err = s.readLayerImageResolved(name, &overlay)
-		if err != nil {
-			return tjs.VoidValue, fmt.Errorf("Layer.loadImages %q: %w", name, err)
-		}
+	}
+	if err != nil {
+		return tjs.VoidValue, fmt.Errorf("Layer.loadImages %q: %w", name, err)
 	}
 	readTime := time.Since(readStarted)
 	var decoded assets.Image
@@ -430,8 +442,13 @@ func (s *Services) layerLoadImages(vm *tjs.VM, layer *Layer, id tjs.ObjectID, ar
 		}()
 		var maskData, provinceData []byte
 		var maskErr, provinceErr error
-		_, maskData, maskErr = s.readLayerImageSidecar(resolvedName, "_m", &overlay)
-		_, provinceData, provinceErr = s.readLayerImageSidecar(resolvedName, "_p", &overlay)
+		if cacheEligible {
+			maskData, maskErr = files.mask.Read()
+			provinceData, provinceErr = files.province.Read()
+		} else {
+			_, maskData, maskErr = s.readLayerImageSidecar(resolvedName, "_m", &overlay)
+			_, provinceData, provinceErr = s.readLayerImageSidecar(resolvedName, "_p", &overlay)
+		}
 		result := <-decodeDone
 		decoded, decodeErr = result.image, result.err
 		decodeTime = time.Since(decodeStarted)

@@ -14,7 +14,7 @@ func TestDecodeTLG5SyntheticRGBA(t *testing.T) {
 		170, 180, 190, 200, 210, 220, 230, 240,
 		5, 15, 25, 35, 45, 55, 65, 75,
 	}
-	encoded := syntheticTLG5(rgba, 4, 2, 2, false)
+	encoded := syntheticTLG5(rgba, 4, 2, 2, 4, false)
 	got, err := DecodeImage(encoded)
 	if err != nil {
 		t.Fatal(err)
@@ -26,7 +26,7 @@ func TestDecodeTLG5SyntheticRGBA(t *testing.T) {
 
 func TestDecodeTLG5CompressedAndTruncated(t *testing.T) {
 	rgba := []byte{25, 77, 130, 255, 0, 128, 200, 12}
-	encoded := syntheticTLG5(rgba, 2, 1, 1, true)
+	encoded := syntheticTLG5(rgba, 2, 1, 1, 4, true)
 	got, err := DecodeTLG(encoded)
 	if err != nil {
 		t.Fatal(err)
@@ -39,6 +39,25 @@ func TestDecodeTLG5CompressedAndTruncated(t *testing.T) {
 			t.Fatalf("truncation at %d unexpectedly decoded", n)
 		} else if !errors.Is(err, ErrTruncated) {
 			t.Fatalf("truncation at %d error = %v", n, err)
+		}
+	}
+}
+
+func TestDecodeTLG5PredictsAcrossBlockBoundaries(t *testing.T) {
+	const width, height = 7, 5
+	for _, channels := range []int{3, 4} {
+		rgba := make([]byte, width*height*4)
+		for i := range rgba {
+			rgba[i] = byte(i * 73)
+			if channels == 3 && i%4 == 3 {
+				rgba[i] = 255
+			}
+		}
+		for _, compressed := range []bool{false, true} {
+			got, err := DecodeTLG(syntheticTLG5(rgba, width, height, 2, channels, compressed))
+			if err != nil || !bytes.Equal(got.RGBA, rgba) {
+				t.Fatalf("TLG5 channels=%d compressed=%t across short final block: %v, got %v", channels, compressed, err, got.RGBA)
+			}
 		}
 	}
 }
@@ -224,11 +243,10 @@ func syntheticTLG6(channels byte, width, height uint32, rgba []byte) []byte {
 
 // syntheticTLG5 writes a tiny valid TLG5 stream using raw planes or literal
 // LZSS planes. It mirrors SaveTLG5's per-row residual and B/G/R decorrelation.
-func syntheticTLG5(rgba []byte, width, height, blockHeight uint32, compressed bool) []byte {
+func syntheticTLG5(rgba []byte, width, height, blockHeight uint32, channels int, compressed bool) []byte {
 	if uint32(len(rgba)) != width*height*4 {
 		panic("invalid synthetic image")
 	}
-	channels := uint8(4)
 	body := make([]byte, 0, len(rgba)+64)
 	blockCount := (height + blockHeight - 1) / blockHeight
 	blockSizes := make([]uint32, blockCount)
@@ -262,7 +280,7 @@ func syntheticTLG5(rgba []byte, width, height, blockHeight uint32, compressed bo
 			}
 		}
 		start := len(body)
-		for c := range planes {
+		for c := range channels {
 			payload := planes[c]
 			mode := byte(1)
 			if compressed {
@@ -278,7 +296,7 @@ func syntheticTLG5(rgba []byte, width, height, blockHeight uint32, compressed bo
 
 	out := make([]byte, len(tlg5Header)+1+12+len(blockSizes)*4+len(body))
 	copy(out, tlg5Header)
-	out[11] = channels
+	out[11] = byte(channels)
 	binary.LittleEndian.PutUint32(out[12:16], width)
 	binary.LittleEndian.PutUint32(out[16:20], height)
 	binary.LittleEndian.PutUint32(out[20:24], blockHeight)

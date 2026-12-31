@@ -2,6 +2,7 @@ package tjs
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -55,6 +56,30 @@ func TestUTF16EqualityAndOrderingBoundaries(t *testing.T) {
 		})
 	}
 }
+func TestObjectStringLookupMatchesUTF16Members(t *testing.T) {
+	o := NewObjectTable().New()
+	for _, name := range []string{"text\x00tail", "湊😀", strings.Repeat("文字😀", 48), "bad\xff\xfe"} {
+		if err := o.SetUnits(UTF16FromString(name), IntegerValue(41)); err != nil {
+			t.Fatal(err)
+		}
+		if value, ok := o.GetString(name); !ok || !value.StrictEqual(IntegerValue(41)) {
+			t.Errorf("GetString(%q) = %v, %v", name, value, ok)
+		}
+	}
+	if err := o.SetUnits(UTF16{0xd800}, IntegerValue(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.SetString("\ufffd", IntegerValue(2)); err != nil {
+		t.Fatal(err)
+	}
+	if value, ok := o.GetString("\ufffd"); !ok || !value.StrictEqual(IntegerValue(2)) {
+		t.Fatalf("replacement-character member = %v, %v", value, ok)
+	}
+	if value, ok := o.GetUnits(UTF16{0xd800}); !ok || !value.StrictEqual(IntegerValue(1)) {
+		t.Fatalf("isolated surrogate member = %v, %v", value, ok)
+	}
+}
+
 func TestBoundGlobalObjectIsDistinctFromNull(t *testing.T) {
 	global := ObjectValue(NewObjectRef(0, 0))
 	if global.IsNull() || !global.ObjectRef().IsValid() {

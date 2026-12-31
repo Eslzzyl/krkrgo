@@ -307,7 +307,7 @@ func (v *VM) Release() error {
 	v.literals = nil
 	v.constructing = nil
 	v.idOrder = nil
-	v.registerScratch = nil
+	clear(v.frameScratch[:])
 	v.inlineEvalPrograms = nil
 	v.gcSeen = gcMarks{}
 	v.gcPending = nil

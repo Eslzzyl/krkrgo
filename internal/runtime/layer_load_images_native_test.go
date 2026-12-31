@@ -914,6 +914,49 @@ func TestNativeLayerLoadImagesArchiveAutoPathChanges(t *testing.T) {
 	}
 }
 
+func TestNativeLayerLoadImagesColdArchiveKeepsCandidateOrder(t *testing.T) {
+	project := t.TempDir()
+	archive := layerImagesTestArchive([]layerImagesArchiveEntry{
+		{"sprite.png", layerLoadImagesPNGBytes(t, color.NRGBA{R: 41, A: 255})},
+		{"sprite_m.png", layerLoadImagesPNGBytes(t, color.NRGBA{B: 83, A: 255})},
+	})
+	if err := os.WriteFile(filepath.Join(project, "data.xp3"), archive, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, pixel := range map[string]color.NRGBA{
+		"sprite.png":   {R: 17, A: 255},
+		"sprite_m.png": {B: 31, A: 255},
+	} {
+		if err := os.WriteFile(filepath.Join(project, name), layerLoadImagesPNGBytes(t, pixel), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	limits := core.DefaultLimits()
+	storage, err := assets.OpenStorage(project, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeArchivesOnCleanup(t, storage)
+	if err := storage.AddSearchPath("images/"); err != nil {
+		t.Fatal(err)
+	}
+	session := NewSession(NewServices(storage, t.TempDir(), limits), 20_000)
+	defer session.Close()
+	if _, err := session.Evaluate(`l = new Layer()`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		red  int64
+	}{{"sprite", 41}, {"sprite.png", 17}} {
+		storage.ClearGraphicCache()
+		got, err := session.Evaluate(`l.loadImages('` + tc.name + `'); (l.getMainPixel(0,0) >> 16) * 256 + l.getMaskPixel(0,0)`)
+		if err != nil || got.IntegerValue() != tc.red*256+83 {
+			t.Fatalf("cold load %s: red and alpha = %#x, err=%v; want %d, 83", tc.name, got.IntegerValue(), err, tc.red)
+		}
+	}
+}
+
 func TestNativeLayerLoadImagesFindsNewSidecarsAfterWarmArchiveLookup(t *testing.T) {
 	project := t.TempDir()
 	save := filepath.Join(project, "savedata")
