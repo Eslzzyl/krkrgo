@@ -67,6 +67,27 @@ func TestCompileEvalAnimationLayerInlineWithProperties(t *testing.T) {
 	}
 }
 
+func TestInlineEvalUsesCurrentContextOnRepeatedExecution(t *testing.T) {
+	program, err := compile("eval-context.tjs", `return "this.answer"!;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm := NewVM()
+	for _, want := range []int64{17, 82, 17} {
+		context, err := vm.NewDictionary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := SetMember(vm.Objects, context, "answer", IntegerValue(want)); err != nil {
+			t.Fatal(err)
+		}
+		got, err := vm.ExecuteInContext(&program, context, vmTestHost{}, nil)
+		if integer, intErr := got.Int(); err != nil || intErr != nil || integer != want {
+			t.Fatalf("eval result = %v (%v, %v), want %d", got, err, intErr, want)
+		}
+	}
+}
+
 func TestCompileInterpolatedString(t *testing.T) {
 	got := executeVMSource(t, `var name = "World"; return @"Hello &name; ${1 + 2}";`)
 	if got.Text() != "Hello World 3" {

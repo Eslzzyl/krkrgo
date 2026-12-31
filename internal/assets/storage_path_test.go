@@ -485,6 +485,46 @@ func TestStorageDirectoryIndexReusesScanAndRefreshesOnMetadataChange(t *testing.
 	}
 }
 
+func TestStorageDirectoryIndexDetectsReplacementWithOriginalTimestamp(t *testing.T) {
+	project := t.TempDir()
+	data := filepath.Join(project, "data")
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(data, "old.txt"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storage, err := OpenStorage(project, core.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.AddSearchPath("data/"); err != nil {
+		t.Fatal(err)
+	}
+	if _, content, err := storage.ReadFirstExisting([]string{"old.txt"}); err != nil || string(content) != "old" {
+		t.Fatalf("initial lookup = %q, %v", content, err)
+	}
+	initial, err := os.Stat(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(data, filepath.Join(project, "previous")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(data, "new.txt"), []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(data, initial.ModTime(), initial.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if _, content, err := storage.ReadFirstExisting([]string{"new.txt"}); err != nil || string(content) != "new" {
+		t.Fatalf("replacement lookup = %q, %v", content, err)
+	}
+}
+
 func TestStorageDirectoryCacheInvalidation(t *testing.T) {
 	project, nextProject := t.TempDir(), t.TempDir()
 	storage, err := OpenStorage(project, core.DefaultLimits())

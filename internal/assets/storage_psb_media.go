@@ -32,7 +32,6 @@ func (s *Storage) RegisterPSBMediaResources(container string, resources map[stri
 		s.psbMediaResources[domain+"/"+name] = data
 	}
 	s.psbMediaMu.Unlock()
-	s.graphicCache.clear()
 	return nil
 }
 

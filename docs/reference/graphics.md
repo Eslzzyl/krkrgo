@@ -123,7 +123,9 @@ present, the C++/Rust-compatible `_m` mask sidecar replaces the decoded alpha
 channel, and `_p` province sidecars are decoded and tiled to the main image
 dimensions. When the main image and any sidecars resolve to stable mounted
 archive entries, a processed-image cache hit can skip reading their contents.
-Resource lookup order and independent pixel ownership per layer are preserved.
+The main image and sidecars share directory and archive checks within one
+lookup. Later loads still observe new save files and loose resources, and each
+layer owns its pixels independently.
 Missing storage preserves `assets.ErrNotFound`; malformed images
 preserve `assets.ErrMalformed`; unsupported extensions/codecs preserve
 `assets.ErrUnsupported`. JXR is recognized by the native graphic extension order

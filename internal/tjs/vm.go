@@ -251,11 +251,12 @@ type vmLegacyFrameRoots struct {
 type LegacyFrameRoots func(registers []Value, context Value) func()
 
 type vmFrameRoots struct {
-	registers        []Value
-	frame            *vmFrame
-	host             Host
-	instructionRoots []Value
-	trackAllocations bool
+	registers            []Value
+	frame                *vmFrame
+	host                 Host
+	instructionRoots     []Value
+	instructionRootsAtGC int
+	trackAllocations     bool
 }
 
 // VM owns the script heap and the global namespace. Objects are retained in an
@@ -272,6 +273,7 @@ type VM struct {
 	Globals                            map[string]Value
 	Executed                           uint64
 	allocationsSinceGC                 uint64
+	gcLiveAllocationTarget             uint64
 	collecting                         bool
 	gcSafeDepth                        int
 	depth                              int
@@ -292,10 +294,10 @@ type VM struct {
 	legacyConstructorDepth             int
 	idOrder                            []ObjectID
 	registerScratch                    []Value
-	gcSeen                             map[ObjectID]struct{}
+	inlineEvalPrograms                 map[string]*Program
+	gcSeen                             gcMarks
 	gcPending                          []ObjectID
 	gcHosts                            []Host
-	gcIDs                              []ObjectID
 	gcRemoved                          []ObjectID
 	executionProfile                   *ExecutionProfile
 }
@@ -412,12 +414,19 @@ func (v *VM) alloc(category ObjectCategory) (Value, ObjectID, error) {
 	if v.Objects == nil {
 		return VoidValue, 0, vmAbortError(errors.New("nil TJS VM"))
 	}
-	if v.depth > 0 && !v.collecting && v.allocationsSinceGC >= vmGCAllocationThreshold {
+	if v.depth > 0 && !v.collecting && v.gcDue() {
 		if len(v.frameRoots) != v.depth {
 			return VoidValue, 0, vmAbortError(errors.New("TJS allocation reached an incomplete collection safe point"))
 		}
-		if _, err := v.collectAtSafePoint(v.frameRoots[len(v.frameRoots)-1].host); err != nil {
-			return VoidValue, 0, vmAbortError(err)
+		frame := &v.frameRoots[len(v.frameRoots)-1]
+		rooted := uint64(len(frame.instructionRoots) - frame.instructionRootsAtGC)
+		// If every new allocation is still rooted by this instruction, a
+		// collection cannot reclaim any of them. Recheck at the next
+		// instruction or at the allocation cap, whichever comes first.
+		if rooted != v.allocationsSinceGC || v.allocationsSinceGC >= vmGCMaxAllocationThreshold {
+			if _, err := v.collectAtSafePoint(frame.host); err != nil {
+				return VoidValue, 0, vmAbortError(err)
+			}
 		}
 	}
 	o := v.Objects.New(category)
@@ -496,12 +505,6 @@ func (v *VM) ObjectsSize() int {
 		return 0
 	}
 	return len(v.meta)
-}
-func (v *VM) allIDsInto(out []ObjectID) []ObjectID {
-	if v == nil || v.Objects == nil {
-		return out[:0]
-	} // ObjectTable intentionally has no iterator; idOrder tracks VM allocations.
-	return append(out[:0], v.idOrder...)
 }
 func (v *VM) obj(id ObjectID) (*Object, error) {
 	o, _, e := v.lookup(id)
@@ -1603,19 +1606,22 @@ func (v *VM) NewArray(items []Value) (Value, error) {
 	if len(items) > maxVMArrayLength {
 		return VoidValue, errors.New("TJS array length limit exceeded")
 	}
-	x, id, e := v.alloc(CategoryArray)
+	_, id, e := v.alloc(CategoryArray)
+	if e != nil {
+		return VoidValue, e
+	}
+	object, e := v.obj(id)
 	if e != nil {
 		return VoidValue, e
 	}
 	for index, item := range items {
-		if e := v.setMember(id, IntegerValue(int64(index)), item); e != nil {
+		if e := object.SetString(strconv.Itoa(index), item); e != nil {
 			return VoidValue, e
 		}
 	}
-	x = ObjectValue(NewObjectRef(id, id))
 	v.meta[id].array = append([]Value(nil), items...)
 	v.meta[id].arrayLength = int64(len(items))
-	return x, nil
+	return ObjectValue(NewObjectRef(id, id)), nil
 }
 
 // GetArrayLength returns the script-visible length of a TJS array value.
@@ -3062,6 +3068,28 @@ func (v *VM) Run(program *Program, host Host, budget *uint64) (Value, error) {
 	return v.Execute(program, host, budget)
 }
 
+// Inline evals such as with(this) property assignments recur across layers.
+// Cache only small programs, with a fixed entry cap per VM.
+func (v *VM) compileInlineEval(source string) (*Program, error) {
+	if cached := v.inlineEvalPrograms[source]; cached != nil {
+		return cached, nil
+	}
+	program, err := CompileEval("<eval operator>", source)
+	if err != nil {
+		return nil, err
+	}
+	if len(source) <= 2048 && len(program.Code) <= 512 {
+		const limit = 128
+		if v.inlineEvalPrograms == nil {
+			v.inlineEvalPrograms = make(map[string]*Program)
+		} else if len(v.inlineEvalPrograms) == limit {
+			clear(v.inlineEvalPrograms)
+		}
+		v.inlineEvalPrograms[source] = &program
+	}
+	return &program, nil
+}
+
 func programConstant(p *Program, index int32) Value {
 	if p == nil || index < 0 || int(index) >= len(p.Constants) {
 		return VoidValue
@@ -3115,8 +3143,9 @@ func (v *VM) run(p *Program, h Host, b *uint64, f vmFrame) (Value, error) {
 		rootIndex := len(v.frameRoots) - 1
 		clear(v.frameRoots[rootIndex].instructionRoots)
 		v.frameRoots[rootIndex].instructionRoots = v.frameRoots[rootIndex].instructionRoots[:0]
+		v.frameRoots[rootIndex].instructionRootsAtGC = 0
 		v.frameRoots[rootIndex].trackAllocations = false
-		if !v.collecting && v.allocationsSinceGC >= vmGCAllocationThreshold {
+		if !v.collecting && v.gcDue() {
 			if _, err := v.collectAtSafePoint(h); err != nil {
 				return VoidValue, vmAbortError(err)
 			}
@@ -3817,11 +3846,11 @@ func (v *VM) run(p *Program, h Host, b *uint64, f vmFrame) (Value, error) {
 			e = v.writeProperty(reg(op.Context), v.frameContextValue(&f), reg(op.Input), h, b)
 		case OpEval: // Eval accepts an expression or a statement script.
 			source := reg(op.Input).Text()
-			q, er := CompileEval("<eval operator>", source)
+			q, er := v.compileInlineEval(source)
 			if er != nil {
 				e = er
 			} else {
-				x, er := v.run(&q, h, b, vmFrame{context: f.context})
+				x, er := v.run(q, h, b, vmFrame{context: f.context})
 				e = er
 				put(op.Out, x)
 			}

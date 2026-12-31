@@ -88,7 +88,7 @@ func resolvePathWithMissingSuffix(path string) (string, error) {
 	suffix := make([]string, 0, 4)
 	for {
 		if _, err := os.Stat(ancestor); err == nil {
-			resolved, err := filepath.EvalSymlinks(ancestor)
+			resolved, err := ResolveExistingPath(ancestor)
 			if err != nil {
 				return "", fmt.Errorf("resolve ancestor: %w", err)
 			}

@@ -61,21 +61,21 @@ func TestKAGParserRestoreAcceptsLegacyLineCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := savedParser.Store()
+	legacy := legacyScenarioFingerprint(savedParser.Scenario())
 
-	changedSource, err := NewKAGParser("legacy.ks", "text\n;changed comment")
-	if err != nil {
+	if err := savedParser.LoadScenario("legacy.ks", "text\n;changed comment"); err != nil {
 		t.Fatal(err)
 	}
-	if err := changedSource.RestoreState(state); err == nil {
+	if err := savedParser.RestoreState(state); err == nil {
 		t.Fatal("checkpoint accepted a scenario with different physical lines")
 	}
 
-	state.Fingerprint = legacyScenarioFingerprint(savedParser.Scenario())
+	state.Fingerprint = legacy
 	state.CurrentLine = 0
-	if err := changedSource.RestoreState(state); err != nil {
+	if err := savedParser.RestoreState(state); err != nil {
 		t.Fatalf("legacy checkpoint was not accepted: %v", err)
 	}
-	if got := changedSource.GetCurLineStr(); got != "text" {
+	if got := savedParser.GetCurLineStr(); got != "text" {
 		t.Fatalf("legacy checkpoint current line = %q, want best-effort %q", got, "text")
 	}
 }

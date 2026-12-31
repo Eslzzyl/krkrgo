@@ -1097,11 +1097,11 @@ func (l *Layer) SetImagePosition(x, y int32) error {
 	if l == nil {
 		return fmt.Errorf("%w: layer has no image", ErrInvalidLayer)
 	}
-	if err := validLayerPixels(l); err != nil {
-		return err
-	}
-	if len(l.RGBA) == 0 {
-		return fmt.Errorf("%w: layer has no image", ErrInvalidLayer)
+	// Position moves the logical image without touching its device pixels.
+	if !l.validImage() {
+		if err := validLayerPixels(l); err != nil {
+			return err
+		}
 	}
 	if x > 0 || y > 0 || int64(l.ImageWidth)+int64(x) < int64(l.Bounds.Width) ||
 		int64(l.ImageHeight)+int64(y) < int64(l.Bounds.Height) {

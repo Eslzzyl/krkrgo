@@ -38,6 +38,10 @@ type WaveSoundBuffer struct {
 	openGeneration           uint64
 	loading                  bool
 	openDone                 chan struct{}
+	openFormatDone           chan struct{}
+	openFormat               waveSoundFormat
+	openFrequency            int32
+	openLabels               []assets.Label
 	asyncOpenErr             error
 	pendingPlay              bool
 	pauseChangedWhileLoading bool
@@ -58,6 +62,11 @@ type WaveSoundBuffer struct {
 	positionClock            uint64
 	fade                     *soundFade
 	fadePending              bool
+}
+
+type waveSoundFormat struct {
+	rate     int32
+	channels uint8
 }
 
 type loadedSound struct {
@@ -164,6 +173,12 @@ func (s *WaveSoundBuffer) Frequency() int32 {
 	if s == nil {
 		return 0
 	}
+	if s.loading {
+		if s.openFrequency != 0 {
+			return s.openFrequency
+		}
+		return int32(s.openFormat.rate)
+	}
 	return s.frequency
 }
 func (s *WaveSoundBuffer) SetFrequency(v int32) error {
@@ -171,7 +186,11 @@ func (s *WaveSoundBuffer) SetFrequency(v int32) error {
 		return fmt.Errorf("sound frequency exceeds supported range")
 	}
 	if s != nil {
-		s.frequency = v
+		if s.loading {
+			s.openFrequency = v
+		} else {
+			s.frequency = v
+		}
 	}
 	return nil
 }
@@ -267,7 +286,7 @@ func (s *WaveSoundBuffer) OpenBytes(data []byte, info assets.LoopInfo) error {
 	if assets.IsTCWF(data) {
 		info = assets.LoopInfo{}
 	}
-	audio, err := decodeSoundBytes(data)
+	audio, err := decodeSoundBytes(data, nil)
 	if err != nil {
 		return err
 	}
@@ -280,16 +299,27 @@ func (s *WaveSoundBuffer) OpenBytes(data []byte, info assets.LoopInfo) error {
 // decodeSoundBytes decodes a sound container without touching buffer state, so
 // callers can keep the audio lock released during the expensive codec work.
 // A missing sidecar returns an empty Audio and no error.
-func decodeSoundBytes(data []byte) (assets.Audio, error) {
+func decodeSoundBytes(data []byte, onFormat func(waveSoundFormat)) (assets.Audio, error) {
 	if assets.IsTCWF(data) {
 		audio, _, err := assets.DecodeTCWF(data)
 		return audio, err
 	}
-	pcm, err := ffmpeg.DecodeAudioBytes("<memory>", data, 32_000_000)
+	decoder, err := ffmpeg.OpenAudioBytes("<memory>", data)
 	if sidecarUnavailable(err) {
 		reportSidecarUnavailable(err)
 		return assets.Audio{}, nil
 	}
+	if err != nil {
+		return assets.Audio{}, err
+	}
+	defer decoder.Close()
+	if onFormat != nil {
+		format := decoder.Metadata()
+		if format.AudioRate > 0 && format.AudioRate <= 768_000 && format.AudioChannels > 0 && format.AudioChannels <= 2 {
+			onFormat(waveSoundFormat{rate: int32(format.AudioRate), channels: format.AudioChannels})
+		}
+	}
+	pcm, err := decoder.DecodePCM(32_000_000)
 	if err != nil {
 		return assets.Audio{}, err
 	}
@@ -305,43 +335,70 @@ func (s *WaveSoundBuffer) beginAsyncOpen() uint64 {
 	s.openGeneration++
 	s.loading = true
 	s.openDone = make(chan struct{})
+	s.signalOpenFormat()
+	s.openFormat = waveSoundFormat{}
+	s.openFrequency = 0
+	s.openLabels = nil
 	s.asyncOpenErr = nil
 	s.pendingPlay = false
 	s.pauseChangedWhileLoading = false
 	return s.openGeneration
 }
 
+func (s *WaveSoundBuffer) signalOpenFormat() {
+	if s.openFormatDone != nil {
+		close(s.openFormatDone)
+		s.openFormatDone = nil
+	}
+}
+
+func (s *WaveSoundBuffer) publishOpenFormat(generation uint64, format waveSoundFormat) {
+	if s.loading && s.openGeneration == generation {
+		s.openFormat = format
+		s.signalOpenFormat()
+	}
+}
+
 // finishAsyncOpen commits a completed worker decode when it still belongs to
 // the latest open request, then starts playback if Play was called meanwhile.
-func (s *WaveSoundBuffer) finishAsyncOpen(generation uint64, audio assets.Audio, info assets.LoopInfo) {
+func (s *WaveSoundBuffer) finishAsyncOpen(generation uint64, audio assets.Audio, info assets.LoopInfo) error {
 	if s == nil || s.openGeneration != generation {
-		return
+		return nil
 	}
 	done := s.openDone
 	defer func() {
 		s.openDone = nil
+		s.signalOpenFormat()
 		if done != nil {
 			close(done)
 		}
 	}()
 	s.loading = false
+	s.openFormat = waveSoundFormat{}
+	frequency := s.openFrequency
+	s.openFrequency = 0
+	s.openLabels = nil
 	play := s.pendingPlay
 	s.pendingPlay = false
 	paused := s.paused
 	preservePause := s.pauseChangedWhileLoading
 	s.pauseChangedWhileLoading = false
 	if audio.Channels == 0 {
-		return
+		return nil
 	}
 	if err := s.OpenAudio(audio, info); err != nil {
-		return
+		return err
 	}
 	if preservePause {
 		s.paused = paused
 	}
-	if play {
-		_ = s.Play()
+	if frequency != 0 {
+		s.frequency = frequency
 	}
+	if play {
+		return s.Play()
+	}
+	return nil
 }
 
 // Play starts a loaded source and clears stale source events. While an

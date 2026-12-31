@@ -26,7 +26,16 @@ func (s *Services) waveSoundLabels(vm *tjs.VM, context tjs.Value, sound *WaveSou
 	if err != nil {
 		return tjs.VoidValue, err
 	}
-	for _, label := range sound.Labels() {
+	var labels []assets.Label
+	var frequency int32
+	if sound.loading {
+		labels = sound.openLabels
+		frequency = sound.openFormat.rate
+	} else if sound.loaded != nil {
+		labels = sound.loaded.stream.info.Labels
+		frequency = int32(sound.loaded.audio.SampleRate)
+	}
+	for _, label := range labels {
 		if budget != nil {
 			if *budget == 0 {
 				return tjs.VoidValue, ErrBudgetExceeded
@@ -38,7 +47,7 @@ func (s *Services) waveSoundLabels(vm *tjs.VM, context tjs.Value, sound *WaveSou
 			return tjs.VoidValue, err
 		}
 		positionMS := int64(0)
-		if frequency := sound.Frequency(); frequency > 0 {
+		if frequency > 0 {
 			positionMS = int64(label.Position * 1000 / uint64(frequency))
 		}
 		for _, member := range []struct {

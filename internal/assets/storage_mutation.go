@@ -28,7 +28,7 @@ func (s *Storage) ExistsNoSearch(name string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return s.contains(normalized)
+	return s.contains(normalized, nil)
 }
 
 // LooseFile returns the canonical operating-system path of an existing loose
@@ -69,7 +69,8 @@ func (s *Storage) DirectoryPath(name string) (string, error) {
 	if strings.ContainsRune(normalized, '>') {
 		return "", fmt.Errorf("archive directories are not locally accessible: %s", normalized)
 	}
-	return s.resolveDirectory(normalized)
+	canonical, _, err := s.resolveDirectory(normalized)
+	return canonical, err
 }
 
 // FileTimes returns one file's modification, access, and creation/change times

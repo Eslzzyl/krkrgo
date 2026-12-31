@@ -96,16 +96,22 @@ func psbResourceData(root assets.Value, data []byte) map[string][]byte {
 			}
 		case []assets.Value:
 			for index, child := range item {
-				visit(child, append(append([]string(nil), path...), strconv.Itoa(index)))
+				switch child.(type) {
+				case assets.Resource, []assets.Value, map[string]assets.Value:
+					visit(child, append(path, strconv.Itoa(index)))
+				}
 			}
 		case map[string]assets.Value:
-			keys := make([]string, 0, len(item))
-			for key := range item {
-				keys = append(keys, key)
+			var keys []string
+			for key, child := range item {
+				switch child.(type) {
+				case assets.Resource, []assets.Value, map[string]assets.Value:
+					keys = append(keys, key)
+				}
 			}
 			sort.Strings(keys)
 			for _, key := range keys {
-				visit(item[key], append(append([]string(nil), path...), key))
+				visit(item[key], append(path, key))
 			}
 		}
 	}
@@ -146,12 +152,14 @@ func psbValueToTJS(vm *tjs.VM, value assets.Value, data []byte, depth int) (tjs.
 		if err != nil {
 			return tjs.VoidValue, err
 		}
+		// Fresh dictionaries have no inherited properties or existing setters.
+		dictionary, _ := vm.Objects.Lookup(object.ObjectRef().Object)
 		for name, item := range v {
 			converted, err := psbValueToTJS(vm, item, data, depth+1)
 			if err != nil {
 				return tjs.VoidValue, err
 			}
-			if err := tjs.SetMember(vm.Objects, object, name, converted); err != nil {
+			if err := dictionary.SetString(name, converted); err != nil {
 				return tjs.VoidValue, err
 			}
 		}

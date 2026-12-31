@@ -19,6 +19,8 @@ const (
 	systemName             = "krkrgo"
 	compactLevelIdle       = 5
 	compactLevelDeactivate = 10
+	compactLevelMinimize   = 15
+	compactLevelMax        = 100
 )
 
 var (
@@ -380,7 +382,7 @@ func (s *Services) systemNative(vm *tjs.VM, operation string, args []tjs.Value, 
 		if s.Storage == nil {
 			return tjs.VoidValue, UnsupportedDevice("graphic cache")
 		}
-		s.Storage.ClearCache()
+		s.Storage.ClearGraphicCache()
 		return tjs.VoidValue, nil
 	case "touchImages":
 		if len(args) < 1 || len(args) > 3 {
@@ -471,7 +473,7 @@ func (s *Services) systemNative(vm *tjs.VM, operation string, args []tjs.Value, 
 		s.MessageMap[id] = message
 		return tjs.IntegerValue(1), nil
 	case "doCompact":
-		level := int64(100)
+		level := int64(compactLevelMax)
 		if len(args) > 0 && !args[0].IsVoid() {
 			var err error
 			level, err = intArg(0)
@@ -479,8 +481,17 @@ func (s *Services) systemNative(vm *tjs.VM, operation string, args []tjs.Value, 
 				return tjs.VoidValue, err
 			}
 		}
-		if level >= compactLevelDeactivate && s.Storage != nil {
-			s.Storage.ClearCache()
+		if s.Storage != nil {
+			if level >= compactLevelMax {
+				s.Storage.ClearCache()
+			} else {
+				if level >= compactLevelDeactivate {
+					s.Storage.ClearStorageLookupCache()
+				}
+				if level >= compactLevelMinimize {
+					s.Storage.ClearGraphicCache()
+				}
+			}
 		}
 		return tjs.VoidValue, nil
 	case "getAboutString":

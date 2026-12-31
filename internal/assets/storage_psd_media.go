@@ -80,7 +80,6 @@ func (s *Storage) ClearPSDMediaCache() {
 		}
 	}
 	s.psdMediaMu.Unlock()
-	s.graphicCache.clear()
 }
 
 // UnregisterPSDMedia removes domains that still refer to document. A newer

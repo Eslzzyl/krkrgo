@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"testing"
+	"time"
 
 	"github.com/eslzzyl/krkrgo/internal/assets"
 	"github.com/eslzzyl/krkrgo/internal/tjs"
@@ -47,6 +48,47 @@ func TestWaveSoundBufferMissingLabelOnEmptySound(t *testing.T) {
 	}
 	if value, err := session.Evaluate("sound.labels.start"); err != nil || !value.IsVoid() {
 		t.Fatalf("missing label on empty sound = %v, err=%v; want void", value, err)
+	}
+}
+
+func TestRealtimeSoundLabelsAvailableBeforePCM(t *testing.T) {
+	session := NewSession(DefaultServices(), 20_000)
+	defer session.Close()
+	value := evalSoundValue(t, session, "sound = new WaveSoundBuffer()")
+	sound := session.Services.Sound(value.ObjectRef().Object)
+	info := assets.LoopInfo{Labels: []assets.Label{{Name: "intro", Position: 8_000}}}
+	generation := sound.beginAsyncOpen()
+	sound.openLabels = info.Labels
+	sound.publishOpenFormat(generation, waveSoundFormat{rate: 16_000, channels: 2})
+	finish := func() {
+		session.Services.audioMu.Lock()
+		defer session.Services.audioMu.Unlock()
+		session.Services.commitAsyncSoundOpen(sound, generation, assets.Audio{
+			Channels: 2, SampleRate: 16_000, Samples: make([]int16, 32_000),
+		}, info, nil)
+	}
+	type result struct {
+		value tjs.Value
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		got, err := session.Evaluate(`labels = sound.labels; sound.frequency + "|" + sound.channels + "|" + sound.bits + "|" + labels.intro.samplePosition + "|" + labels.intro.position`)
+		done <- result{got, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err != nil || got.value.Text() != "16000|2|16|8000|500" {
+			t.Fatalf("format and labels during decode = %v, %v", got.value, got.err)
+		}
+	case <-time.After(time.Second):
+		finish()
+		<-done
+		t.Fatal("labels remained blocked until PCM completion")
+	}
+	finish()
+	if got, err := session.Evaluate(`(labels === sound.labels) && sound.labels.intro.position == 500`); err != nil || got.IntegerValue() != 1 {
+		t.Fatalf("labels after PCM completion = %v, %v", got, err)
 	}
 }
 

@@ -82,6 +82,32 @@ func imageToStraightRGBA(decoded image.Image, bounds image.Rectangle) *image.NRG
 	}
 	rgba := image.NewNRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
 	switch src := decoded.(type) {
+	case *image.YCbCr:
+		// JPEG is opaque, so the standard library's specialized RGBA draw
+		// can write directly into the straight-alpha destination storage.
+		dst := image.RGBA{Pix: rgba.Pix, Stride: rgba.Stride, Rect: rgba.Rect}
+		draw.Draw(&dst, dst.Bounds(), src, bounds.Min, draw.Src)
+	case *image.Paletted:
+		// Match draw.Src's RGBA64 conversion once per palette entry.
+		var palette [256][4]byte
+		for i, c := range src.Palette[:min(len(src.Palette), len(palette))] {
+			r, g, b, a := c.RGBA()
+			if a>>8 == 0 {
+				continue
+			}
+			if a != 0xffff {
+				r, g, b = r*0xffff/a, g*0xffff/a, b*0xffff/a
+			}
+			palette[i] = [4]byte{byte(r >> 8), byte(g >> 8), byte(b >> 8), byte(a >> 8)}
+		}
+		for y := range bounds.Dy() {
+			start := src.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			dest := rgba.Pix[y*rgba.Stride:][:rgba.Stride]
+			for _, index := range src.Pix[start:][:bounds.Dx()] {
+				copy(dest[:4], palette[index][:])
+				dest = dest[4:]
+			}
+		}
 	case *image.NRGBA:
 		for y := range bounds.Dy() {
 			srcOffset := src.PixOffset(bounds.Min.X, bounds.Min.Y+y)

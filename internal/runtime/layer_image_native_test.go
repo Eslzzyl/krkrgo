@@ -571,7 +571,9 @@ func TestNativeGPUCaptureDefersGenericImageOperations(t *testing.T) {
 	src.setImageSize(2, 1); copied.setImageSize(2, 1); blended.setImageSize(2, 1); affine.setImageSize(2, 1); affineClear.setImageSize(2, 1); affineThenClear.setImageSize(2, 1); assigned.setImageSize(2, 1); staticSource.setImageSize(2, 1); staticAssigned.setImageSize(2, 1);
 src.fillRect(0, 0, 2, 1, 0xff204060);
 staticSource.fillRect(0, 0, 2, 1, 0xffff0000);
+copied.setSize(1, 1);
 copied.copyRect(0, 0, src, 0, 0, 2, 1);
+copied.imageLeft = -1;
 blended.operateRect(0, 0, src, 0, 0, 2, 1);
 affine.affineCopy(src, 0, 0, 2, 1, false, 0, 0, 2, 0, 0, 1);
 affineClear.affineCopy(src, 0, 0, 2, 1, false, 0, 0, 2, 0, 0, 1, stNearest, true);

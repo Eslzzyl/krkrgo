@@ -11,7 +11,7 @@ import (
 // keeps parsing deterministic and makes a parser safe to use for save/restore.
 type KAGParser struct {
 	parser              *kag.Parser
-	state               KAGState
+	fingerprint         string
 	ignoreCR            bool
 	processSpecialTags  bool
 	multiLineTagEnabled bool
@@ -81,7 +81,6 @@ func NewKAGParserFromScenario(scenario kag.Scenario) *KAGParser {
 		paramMacroDefs:     make(map[string][]kag.Attribute),
 		macroIndexErr:      err,
 	}
-	p.state = newKAGState(scenario)
 	return p
 }
 
@@ -202,7 +201,7 @@ func (p *KAGParser) clear() error {
 	}
 	scenario := kag.Scenario{}
 	p.parser = kag.NewParser(scenario)
-	p.state = newKAGState(scenario)
+	p.fingerprint = ""
 	p.conditions = nil
 	p.conditionCalls = nil
 	p.ignoreDepth = 0

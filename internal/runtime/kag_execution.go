@@ -511,7 +511,9 @@ func (p *KAGParser) restoreScenarioCallFrame(frame kagScenarioCallFrame) error {
 		return fmt.Errorf("invalid KAG scenario call frame")
 	}
 	p.parser = frame.parser
-	p.state = frame.state
+	// Frames own the matching scenario. Imported frames are validated and
+	// recreated by restoreKAGScenarioCallFrames before reaching this path.
+	p.fingerprint = frame.state.Fingerprint
 	p.macroRanges = frame.macroRanges
 	p.macroIndexErr = frame.macroIndexErr
 	return p.restoreLocalState(frame.state)
@@ -967,7 +969,7 @@ func (p *KAGParser) LoadScenario(storage, source string) error {
 	// Definitions persist across scenarios; this scenario contributes only
 	// the token ranges needed to skip definitions when execution reaches them.
 	p.parser = kag.NewParser(scenario)
-	p.state = newKAGState(scenario)
+	p.fingerprint = ""
 	p.macroRanges = ranges
 	p.legacyText = nil
 	p.injectedTokens = nil

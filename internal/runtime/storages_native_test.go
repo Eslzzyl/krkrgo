@@ -366,7 +366,7 @@ func localStorageDirectoryURI(path string) string {
 
 // closeArchivesOnCleanup releases XP3 file handles on platforms that refuse to
 // remove directories holding open files.
-func closeArchivesOnCleanup(t *testing.T, storage *assets.Storage) {
+func closeArchivesOnCleanup(t testing.TB, storage *assets.Storage) {
 	t.Helper()
 	if storage == nil {
 		return

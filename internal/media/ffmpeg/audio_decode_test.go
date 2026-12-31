@@ -67,7 +67,7 @@ func TestDecodeAllAudioConvertsEachBatchInOrder(t *testing.T) {
 		}
 	}
 
-	pcm, err := decoder.decodeAllAudio(2)
+	pcm, err := decoder.DecodePCM(2)
 	if err != nil {
 		t.Fatalf("decode all audio = %v", err)
 	}
@@ -101,7 +101,7 @@ func TestDecodeAllAudioExceedsFrameLimit(t *testing.T) {
 		return avErrorEOF
 	}
 
-	_, err := decoder.decodeAllAudio(1)
+	_, err := decoder.DecodePCM(1)
 	if !errors.Is(err, ErrMalformed) || !strings.Contains(err.Error(), "exceeds frame limit") {
 		t.Fatalf("decode all audio = %v, want frame limit error", err)
 	}
@@ -116,7 +116,7 @@ func TestDecodeAllAudioReportsDemuxError(t *testing.T) {
 		return -1094995529 // AVERROR_INVALIDDATA
 	}
 
-	_, err := decoder.decodeAllAudio(16)
+	_, err := decoder.DecodePCM(16)
 	if !errors.Is(err, ErrMalformed) || !strings.Contains(err.Error(), "av_read_frame returned -1094995529") {
 		t.Fatalf("decode all audio = %v, want malformed input with the original demux error code", err)
 	}

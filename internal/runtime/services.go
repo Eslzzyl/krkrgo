@@ -75,6 +75,7 @@ type Services struct {
 	varStorageVM            *tjs.VM
 	csvParserVM             *tjs.VM
 	graphicCacheSystemLimit uint64
+	imageLookups            imageLookupBatch
 	Clock                   Clock
 	TimeMS                  uint64
 	clockPolls              uint64
@@ -1760,6 +1761,10 @@ func (s *Services) stopAllSoundsLocked() error {
 // In realtime mode the mixer renders ahead of the device, so the queued lead
 // is removed from the raw mixer position.
 func (s *Services) playbackSamplePosition(sound *WaveSoundBuffer) uint64 {
+	if sound.loading {
+		// The newly opened source has not submitted any samples yet.
+		return 0
+	}
 	position := sound.SamplePosition()
 	lead := s.AudioMixer.LeadFrames()
 	if lead == 0 || sound.frequency <= 0 {
@@ -1825,19 +1830,22 @@ func (s *Services) decodeSoundOpen(x tjs.Value, operation string) (assets.Audio,
 	if err != nil {
 		return assets.Audio{}, assets.LoopInfo{}, err
 	}
-	audio, err := decodeSoundBytes(data)
+	audio, err := decodeSoundBytes(data, nil)
 	return audio, info, err
 }
 
 // commitAsyncSoundOpen installs a worker decode while the caller holds audioMu.
 func (s *Services) commitAsyncSoundOpen(sound *WaveSoundBuffer, generation uint64, audio assets.Audio, info assets.LoopInfo, decodeErr error) {
-	if sound.openGeneration == generation {
-		sound.asyncOpenErr = decodeErr
+	if sound.openGeneration != generation {
+		return
 	}
+	if openErr := sound.finishAsyncOpen(generation, audio, info); decodeErr == nil {
+		decodeErr = openErr
+	}
+	sound.asyncOpenErr = decodeErr
 	if decodeErr != nil {
 		log.Printf("krkrgo: WaveSoundBuffer decode failed: %v", decodeErr)
 	}
-	sound.finishAsyncOpen(generation, audio, info)
 }
 
 // SoundNative invokes the script-facing WaveSoundBuffer operation set.
@@ -1963,9 +1971,15 @@ func (s *Services) SoundNative(vm *tjs.VM, context tjs.Value, operation string, 
 		return x.Truth()
 	}
 	queue := func() (tjs.Value, error) { return tjs.VoidValue, s.queueSoundEvents(id, sound) }
-	waitForOpen := func() error {
-		for sound.loading {
+	waitForOpen := func(formatOnly bool) error {
+		for sound.loading && (!formatOnly || sound.openFormat.rate == 0) {
 			done := sound.openDone
+			if formatOnly {
+				if sound.openFormatDone == nil {
+					sound.openFormatDone = make(chan struct{})
+				}
+				done = sound.openFormatDone
+			}
 			if done == nil {
 				return fmt.Errorf("sound open has no completion signal")
 			}
@@ -1976,8 +1990,16 @@ func (s *Services) SoundNative(vm *tjs.VM, context tjs.Value, operation string, 
 		return sound.asyncOpenErr
 	}
 	switch operation {
-	case "get:position", "get:samplePosition", "get:totalTime", "get:frequency", "get:bits", "get:channels", "get:sampleValue", "get:labels", "set:frequency", "set:position", "set:samplePosition", "setPos", "setSamplePosition":
-		if err := waitForOpen(); err != nil {
+	case "get:frequency", "get:bits", "get:channels", "get:labels", "set:frequency":
+		if err := waitForOpen(true); err != nil {
+			return tjs.VoidValue, err
+		}
+	case "get:position", "get:samplePosition":
+		if sound.asyncOpenErr != nil {
+			return tjs.VoidValue, sound.asyncOpenErr
+		}
+	case "get:totalTime", "get:sampleValue", "set:position", "set:samplePosition", "setPos", "setSamplePosition":
+		if err := waitForOpen(false); err != nil {
 			return tjs.VoidValue, err
 		}
 	}
@@ -2001,9 +2023,17 @@ func (s *Services) SoundNative(vm *tjs.VM, context tjs.Value, operation string, 
 			if readErr != nil {
 				return tjs.VoidValue, readErr
 			}
+			if err := s.invalidateWaveSoundLabels(vm, context, budget); err != nil {
+				return tjs.VoidValue, err
+			}
 			generation := sound.beginAsyncOpen()
+			sound.openLabels = info.Labels
 			go func() {
-				audio, decodeErr := decodeSoundBytes(data)
+				audio, decodeErr := decodeSoundBytes(data, func(format waveSoundFormat) {
+					s.audioMu.Lock()
+					sound.publishOpenFormat(generation, format)
+					s.audioMu.Unlock()
+				})
 				s.audioMu.Lock()
 				s.commitAsyncSoundOpen(sound, generation, audio, info, decodeErr)
 				s.audioMu.Unlock()
@@ -2111,8 +2141,14 @@ func (s *Services) SoundNative(vm *tjs.VM, context tjs.Value, operation string, 
 	case "get:frequency":
 		return tjs.IntegerValue(int64(sound.Frequency())), nil
 	case "get:bits":
+		if sound.loading {
+			return tjs.IntegerValue(16), nil
+		}
 		return tjs.IntegerValue(int64(sound.Bits())), nil
 	case "get:channels":
+		if sound.loading {
+			return tjs.IntegerValue(int64(sound.openFormat.channels)), nil
+		}
 		return tjs.IntegerValue(int64(sound.Channels())), nil
 	case "get:volume":
 		return tjs.IntegerValue(int64(sound.Volume())), nil

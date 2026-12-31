@@ -134,9 +134,10 @@ func TestGraphicArchiveProbeDoesNotReadImageDependencies(t *testing.T) {
 		archive.file = &countingGraphicArchiveFile{File: archive.file.(*os.File), reads: &reads}
 	}
 	candidates := [][]string{{"sprite.bmp", "sprite.png"}, {"sprite_m.bmp", "sprite_m.png"}, {"sprite_p.bmp", "sprite_p.png"}}
+	lookup := storage.NewGraphicArchiveLookup()
 	for _, names := range candidates {
 		before := reads
-		name, _, found, eligible := storage.GraphicArchiveProbe(names, true)
+		name, _, found, eligible := lookup.Probe(names, true)
 		if !eligible || !found || name != names[1] || reads != before {
 			t.Fatalf("probe %v = %q, found=%v eligible=%v, reads=%d", names, name, found, eligible, reads-before)
 		}
@@ -149,8 +150,9 @@ func TestGraphicArchiveProbeDoesNotReadImageDependencies(t *testing.T) {
 		t.Fatalf("archive reads = %d, want at least %d", reads, len(candidates))
 	}
 	before := reads
+	lookup = storage.NewGraphicArchiveLookup()
 	for _, names := range candidates {
-		if _, _, found, eligible := storage.GraphicArchiveProbe(names, true); !found || !eligible {
+		if _, _, found, eligible := lookup.Probe(names, true); !found || !eligible {
 			t.Fatalf("warm probe %v: found=%v eligible=%v", names, found, eligible)
 		}
 	}
@@ -160,7 +162,8 @@ func TestGraphicArchiveProbeDoesNotReadImageDependencies(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(project, "sprite_m.png"), []byte("loose"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, eligible := storage.GraphicArchiveProbe(candidates[1], true); eligible {
+	lookup = storage.NewGraphicArchiveLookup()
+	if _, _, _, eligible := lookup.Probe(candidates[1], true); eligible {
 		t.Fatal("probe accepted a newly created loose sidecar")
 	}
 }

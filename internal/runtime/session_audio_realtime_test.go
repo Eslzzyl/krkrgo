@@ -172,6 +172,7 @@ func TestRealtimeSoundOpenWaitTracksLatestGeneration(t *testing.T) {
 	}()
 
 	session.Services.audioMu.Lock()
+	sound.publishOpenFormat(first, waveSoundFormat{rate: 8_000, channels: 1})
 	session.Services.commitAsyncSoundOpen(sound, first, assets.Audio{Channels: 1, SampleRate: 8_000, Samples: []int16{1}}, assets.LoopInfo{}, nil)
 	session.Services.audioMu.Unlock()
 	select {
@@ -181,18 +182,70 @@ func TestRealtimeSoundOpenWaitTracksLatestGeneration(t *testing.T) {
 	}
 
 	session.Services.audioMu.Lock()
-	session.Services.commitAsyncSoundOpen(sound, second, assets.Audio{Channels: 1, SampleRate: 16_000, Samples: []int16{1}}, assets.LoopInfo{}, nil)
+	sound.publishOpenFormat(second, waveSoundFormat{rate: 16_000, channels: 1})
 	session.Services.audioMu.Unlock()
 	select {
 	case got := <-read:
 		if got.err != nil {
-			t.Fatalf("read after latest open commit: %v", got.err)
+			t.Fatalf("read after latest format published: %v", got.err)
 		}
 		if frequency, err := got.value.Int(); err != nil || frequency != 16_000 {
 			t.Fatalf("frequency after latest open = %v (%v), want 16000", got.value, err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("format read remained blocked after latest open committed")
+		session.Services.audioMu.Lock()
+		session.Services.commitAsyncSoundOpen(sound, second, assets.Audio{Channels: 1, SampleRate: 16_000, Samples: []int16{1}}, assets.LoopInfo{}, nil)
+		session.Services.audioMu.Unlock()
+		<-read
+		t.Fatal("format read remained blocked until PCM completion")
+	}
+}
+
+func TestRealtimeSoundTransportBeforePCM(t *testing.T) {
+	session := NewSession(DefaultServices(), 100_000)
+	defer session.Close()
+	value, err := session.Evaluate(`sound = new WaveSoundBuffer()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sound := session.Services.Sound(value.ObjectRef().Object)
+	audio := assets.Audio{Channels: 1, SampleRate: 8_000, Samples: []int16{1, 2, 3, 4}}
+	if err := sound.OpenAudio(audio, assets.LoopInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sound.SetSamplePosition(2); err != nil {
+		t.Fatal(err)
+	}
+	generation := sound.beginAsyncOpen()
+	sound.publishOpenFormat(generation, waveSoundFormat{rate: 8_000, channels: 1})
+	result := make(chan error, 1)
+	go func() {
+		_, err := session.Evaluate(`
+			if (sound.position != 0 || sound.samplePosition != 0) throw "previous source cursor";
+			sound.frequency = 6000;
+			if (sound.frequency != 6000) throw "pending frequency";
+			sound.play();
+		`)
+		result <- err
+	}()
+	commit := func() {
+		session.Services.audioMu.Lock()
+		session.Services.commitAsyncSoundOpen(sound, generation, audio, assets.LoopInfo{}, nil)
+		session.Services.audioMu.Unlock()
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		commit()
+		<-result
+		t.Fatal("transport operations blocked on PCM")
+	}
+	commit()
+	if sound.Status() != SoundPlay || sound.SamplePosition() != 0 || sound.Frequency() != 6_000 {
+		t.Fatalf("committed transport = %s, %d frames, %d Hz", sound.Status(), sound.SamplePosition(), sound.Frequency())
 	}
 }
 

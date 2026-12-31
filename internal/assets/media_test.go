@@ -129,6 +129,38 @@ func TestImageToStraightRGBA64(t *testing.T) {
 	}
 }
 
+func TestYCbCrStraightRGBAOddCrop(t *testing.T) {
+	src := image.NewYCbCr(image.Rect(0, 0, 5, 5), image.YCbCrSubsampleRatio420)
+	bounds := image.Rect(1, 1, 4, 4)
+	for i := range src.Y {
+		src.Y[i] = byte(i*7 + 30)
+	}
+	for i := range src.Cb {
+		src.Cb[i], src.Cr[i] = byte(i*9+80), byte(i*5+144)
+	}
+	got := imageToStraightRGBA(src.SubImage(bounds), bounds)
+	for y := range bounds.Dy() {
+		for x := range bounds.Dx() {
+			pixel := color.NRGBAModel.Convert(src.At(x+bounds.Min.X, y+bounds.Min.Y)).(color.NRGBA)
+			if actual := got.NRGBAAt(x, y); actual != pixel {
+				t.Fatalf("YCbCr crop (%d,%d) = %v, want %v", x, y, actual, pixel)
+			}
+		}
+	}
+}
+
+func TestPalettedStraightRGBACroppedStride(t *testing.T) {
+	src := image.NewPaletted(image.Rect(3, 4, 6, 6), color.Palette{
+		color.NRGBA{R: 255}, color.RGBA{R: 64, A: 128}, color.NRGBA{B: 255, A: 255},
+	})
+	copy(src.Pix, []byte{2, 1, 0, 0, 2, 1})
+	bounds := image.Rect(4, 4, 6, 6)
+	want := []byte{127, 0, 0, 128, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 128}
+	if got := imageToStraightRGBA(src.SubImage(bounds), bounds); !bytes.Equal(got.Pix, want) {
+		t.Fatalf("paletted crop = %v, want %v", got.Pix, want)
+	}
+}
+
 func TestDecodeImageReturnsStraightRGBA(t *testing.T) {
 	src := image.NewNRGBA(image.Rect(0, 0, 3, 1))
 	copy(src.Pix, []byte{10, 20, 30, 64, 90, 80, 70, 0, 1, 2, 3, 255})

@@ -9,11 +9,57 @@ import (
 
 const maxGraphicCacheEntries = 4096
 
-// GraphicArchiveProbe resolves image candidates without reading their bytes.
-// It succeeds only for absent candidates or unprotected members of local,
-// unchanged mounted archives; all other sources use the ordinary read path.
+type graphicArchiveRevision struct {
+	size, modified int64
+}
+
+// GraphicArchiveLookup shares directory and archive metadata across the image
+// and its sidecars. Its lifetime is one resolution pass; start a new lookup to
+// observe filesystem changes, including when revalidating after a read.
+type GraphicArchiveLookup struct {
+	storage   *Storage
+	search    storageCandidateLookup
+	revisions map[*Archive]graphicArchiveRevision
+}
+
+// GraphicArchiveVersions records the opened archive revisions used by a
+// resolution. Callers must separately check for changes to path resolution.
+type GraphicArchiveVersions struct {
+	revisions map[*Archive]graphicArchiveRevision
+}
+
+func (l *GraphicArchiveLookup) Versions() GraphicArchiveVersions {
+	return GraphicArchiveVersions{revisions: l.revisions}
+}
+
+func openedGraphicArchiveInfo(archive *Archive) (os.FileInfo, bool) {
+	file, ok := archive.file.(interface{ Stat() (os.FileInfo, error) })
+	if !ok {
+		return nil, false
+	}
+	info, err := file.Stat()
+	return info, err == nil && info.Mode().IsRegular()
+}
+
+func (v GraphicArchiveVersions) Unchanged() bool {
+	for archive, revision := range v.revisions {
+		info, ok := openedGraphicArchiveInfo(archive)
+		if !ok || info.Size() != revision.size || info.ModTime().UnixNano() != revision.modified {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Storage) NewGraphicArchiveLookup() GraphicArchiveLookup {
+	return GraphicArchiveLookup{storage: s}
+}
+
+// Probe resolves image candidates without reading their bytes. Absent
+// candidates and unprotected members of stable local archives are eligible.
 // first selects ReadFirstExisting's candidate ordering rather than Read's.
-func (s *Storage) GraphicArchiveProbe(names []string, first bool) (resolved, version string, found, eligible bool) {
+func (l *GraphicArchiveLookup) Probe(names []string, first bool) (resolved, version string, found, eligible bool) {
+	s := l.storage
 	if s == nil || s.backend != nil || len(names) == 0 {
 		return "", "", false, false
 	}
@@ -26,23 +72,27 @@ func (s *Storage) GraphicArchiveProbe(names []string, first bool) (resolved, ver
 		if !exists || entry.Encrypted {
 			return false
 		}
-		file, ok := archive.file.(interface{ Stat() (os.FileInfo, error) })
-		if !ok {
-			return false
+		revision, checked := l.revisions[archive]
+		if !checked {
+			opened, ok := openedGraphicArchiveInfo(archive)
+			if !ok {
+				return false
+			}
+			current, err := statWithIdentity(archive.Path)
+			if err != nil || !os.SameFile(opened, current) {
+				return false
+			}
+			revision = graphicArchiveRevision{size: opened.Size(), modified: opened.ModTime().UnixNano()}
+			if l.revisions == nil {
+				l.revisions = make(map[*Archive]graphicArchiveRevision)
+			}
+			l.revisions[archive] = revision
 		}
-		opened, err := file.Stat()
-		if err != nil || !opened.Mode().IsRegular() {
-			return false
-		}
-		current, err := os.Stat(archive.Path)
-		if err != nil || !os.SameFile(opened, current) {
-			return false
-		}
-		version = fmt.Sprintf("%d:%s:%d:%d", index, member, opened.Size(), opened.ModTime().UnixNano())
+		version = fmt.Sprintf("%d:%s:%d:%d", index, member, revision.size, revision.modified)
 		return true
 	}
 	if first && len(s.searchPaths) > 0 {
-		name, _, hit, fallback, err := s.readFirstLooseExistingWithSearchPaths(names, probe)
+		name, _, hit, fallback, err := s.readFirstLooseExistingWithSearchPaths(names, probe, &l.search)
 		if err != nil {
 			return "", "", false, false
 		}
@@ -58,14 +108,14 @@ func (s *Storage) GraphicArchiveProbe(names []string, first bool) (resolved, ver
 		if err != nil {
 			return "", "", false, false
 		}
-		located, err := s.Resolve(normalized)
+		located, err := s.resolve(normalized, &l.search)
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
 		if err != nil {
 			return "", "", false, false
 		}
-		loose, err := s.loosePath(located)
+		loose, err := s.loosePathWithLookup(located, &l.search)
 		if err != nil || loose != "" {
 			return "", "", false, false
 		}
@@ -123,20 +173,20 @@ func (s *Storage) GraphicCacheGet(key GraphicCacheKey) (GraphicCacheEntry, bool)
 		return GraphicCacheEntry{}, false
 	}
 	cache.touch(item)
-	value := cloneGraphicCacheEntry(item.value)
+	value := item.value // Entries keep immutable buffers, even after eviction.
 	cache.mu.Unlock()
-	return value, true
+	return cloneGraphicCacheEntry(value), true
 }
 
 func (s *Storage) GraphicCachePut(key GraphicCacheKey, value GraphicCacheEntry) {
 	if s == nil || s.limits.CacheBytes == 0 {
 		return
 	}
-	value = cloneGraphicCacheEntry(value)
 	valueBytes := graphicCacheEntryBytes(value)
 	if valueBytes > s.limits.CacheBytes {
 		return
 	}
+	value = cloneGraphicCacheEntry(value)
 	cache := &s.graphicCache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()

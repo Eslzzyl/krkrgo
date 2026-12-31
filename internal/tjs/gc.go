@@ -3,6 +3,7 @@ package tjs
 import (
 	"errors"
 	"reflect"
+	"slices"
 )
 
 func appendGCTraceHost(hosts []Host, candidate Host) []Host {
@@ -21,26 +22,71 @@ func appendGCTraceHost(hosts []Host, candidate Host) []Host {
 }
 
 const vmGCAllocationThreshold = 8192
+const vmGCMaxAllocationThreshold = 8 * vmGCAllocationThreshold
 
-func markObjectID(id ObjectID, seen map[ObjectID]struct{}, pending *[]ObjectID) {
+func (v *VM) gcDue() bool {
+	return v.allocationsSinceGC >= max(vmGCAllocationThreshold, v.gcLiveAllocationTarget)
+}
+
+type gcMarks struct {
+	base   ObjectID
+	bits   []uint64
+	sparse map[ObjectID]struct{}
+}
+
+func (m *gcMarks) reset(objects int) {
+	// Most recently allocated IDs are close together. Bound the dense window
+	// independently of the global ID counter; older or interleaved IDs use the map.
+	words := min(max(vmGCAllocationThreshold/64, (objects+15)/16), 1<<14)
+	m.bits = slices.Grow(m.bits[:0], words)[:words]
+	clear(m.bits)
+	clear(m.sparse)
+	end := ObjectID(nextObjectID.Load())
+	m.base = end - min(end, ObjectID(words*64-1))
+}
+
+func (m *gcMarks) contains(id ObjectID) bool {
+	offset := id - m.base
+	if word := offset / 64; word < ObjectID(len(m.bits)) {
+		return m.bits[word]&(uint64(1)<<(offset%64)) != 0
+	}
+	_, ok := m.sparse[id]
+	return ok
+}
+
+func markObjectID(id ObjectID, seen *gcMarks, pending *[]ObjectID) {
 	if id == 0 {
 		return
 	}
-	if _, ok := seen[id]; ok {
-		return
+	offset := id - seen.base
+	if word := offset / 64; word < ObjectID(len(seen.bits)) {
+		mask := uint64(1) << (offset % 64)
+		if seen.bits[word]&mask != 0 {
+			return
+		}
+		seen.bits[word] |= mask
+	} else {
+		if _, ok := seen.sparse[id]; ok {
+			return
+		}
+		if seen.sparse == nil {
+			seen.sparse = make(map[ObjectID]struct{})
+		}
+		seen.sparse[id] = struct{}{}
 	}
-	seen[id] = struct{}{}
 	*pending = append(*pending, id)
 }
-func markValue(value Value, seen map[ObjectID]struct{}, pending *[]ObjectID) {
+func markValue(value Value, seen *gcMarks, pending *[]ObjectID) {
 	if value.Kind() != KindObject {
 		return
 	}
 	ref := value.ObjectRef()
 	markObjectID(ref.Object, seen, pending)
-	markObjectID(ref.Context, seen, pending)
+	if ref.Context != ref.Object {
+		markObjectID(ref.Context, seen, pending)
+	}
 }
-func (v *VM) markObject(id ObjectID, seen map[ObjectID]struct{}, pending *[]ObjectID) {
+func (v *VM) markObject(id ObjectID, seen *gcMarks, pending *[]ObjectID) {
 	o, ok := v.Objects.Lookup(id)
 	if !ok {
 		return
@@ -140,14 +186,9 @@ func (v *VM) collectGarbage(host Host) (int, error) {
 	}
 	v.collecting = true
 	defer func() { v.collecting = false }()
-	if v.gcSeen == nil {
-		v.gcSeen = make(map[ObjectID]struct{}, len(v.meta))
-	}
-	clear(v.gcSeen)
-	seen := v.gcSeen
-	pending := v.gcPending[:0]
-	seen[0] = struct{}{}
-	pending = append(pending, 0)
+	seen := &v.gcSeen
+	seen.reset(len(v.meta))
+	pending := append(v.gcPending[:0], 0)
 	for _, x := range v.Globals {
 		markValue(x, seen, &pending)
 	}
@@ -219,12 +260,10 @@ func (v *VM) collectGarbage(host Host) (int, error) {
 		}
 	}
 	removedIDs := v.gcRemoved[:0]
-	ids := v.allIDsInto(v.gcIDs)
-	for _, id := range ids {
-		if id == 0 {
-			continue
-		}
-		if _, ok := seen[id]; ok {
+	kept := v.idOrder[:0]
+	for _, id := range v.idOrder {
+		if id == 0 || seen.contains(id) {
+			kept = append(kept, id)
 			continue
 		}
 		v.Objects.Remove(id)
@@ -232,19 +271,19 @@ func (v *VM) collectGarbage(host Host) (int, error) {
 		delete(v.roots, ObjectRef{Object: id})
 		removedIDs = append(removedIDs, id)
 	}
-	kept := v.idOrder[:0]
-	for _, id := range v.idOrder {
-		if v.meta[id] != nil {
-			kept = append(kept, id)
-		}
-	}
 	v.idOrder = kept
 	registry.dropIDs(v.Objects, removedIDs)
 	v.gcPending = pending
 	v.gcHosts = hosts
-	v.gcIDs = ids
 	v.gcRemoved = removedIDs
 	v.allocationsSinceGC = 0
+	for i := range v.frameRoots {
+		frame := &v.frameRoots[i]
+		frame.instructionRootsAtGC = len(frame.instructionRoots)
+	}
+	// Larger live graphs take longer to trace. Amortize that cost over new
+	// allocations while keeping the amount of uncollected garbage bounded.
+	v.gcLiveAllocationTarget = min(uint64(len(v.meta))/2, vmGCMaxAllocationThreshold)
 	return len(removedIDs), nil
 }
 
@@ -269,10 +308,10 @@ func (v *VM) Release() error {
 	v.constructing = nil
 	v.idOrder = nil
 	v.registerScratch = nil
-	v.gcSeen = nil
+	v.inlineEvalPrograms = nil
+	v.gcSeen = gcMarks{}
 	v.gcPending = nil
 	v.gcHosts = nil
-	v.gcIDs = nil
 	v.gcRemoved = nil
 	return nil
 }

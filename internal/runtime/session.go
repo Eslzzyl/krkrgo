@@ -1920,6 +1920,10 @@ func (s *Session) DispatchEvents() error {
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
+	if canWatchImagePaths {
+		s.Services.imageLookups.depth++
+		defer s.Services.imageLookups.end()
+	}
 	profile := os.Getenv("KRKRGO_RENDER_STATS") != ""
 	callbackTraceThreshold := time.Millisecond
 	if StallTraceEnabled() {

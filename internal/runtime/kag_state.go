@@ -48,8 +48,11 @@ type KAGState struct {
 // KAGParserState is the descriptive spelling used by host save systems.
 type KAGParserState = KAGState
 
-func newKAGState(scenario kag.Scenario) KAGState {
-	return KAGState{Storage: scenario.Storage, Fingerprint: scenarioFingerprint(scenario)}
+func (p *KAGParser) scenarioFingerprint() string {
+	if p.fingerprint == "" {
+		p.fingerprint = scenarioFingerprint(p.parser.Scenario())
+	}
+	return p.fingerprint
 }
 
 func scenarioFingerprint(scenario kag.Scenario) string {
@@ -200,12 +203,13 @@ func (p *KAGParser) storeState(includeDefinitions, includeCrossCalls bool) KAGSt
 		return KAGState{}
 	}
 	cursor := p.parser.State()
-	state := p.state
-	state.Storage = p.parser.Scenario().Storage
-	state.Position = cursor.Position
-	state.CurrentLine = cursor.CurrentLine
-	state.Calls = append([]int(nil), cursor.Calls...)
-	state.Fingerprint = scenarioFingerprint(p.parser.Scenario())
+	state := KAGState{
+		Storage:     p.parser.Scenario().Storage,
+		Position:    cursor.Position,
+		CurrentLine: cursor.CurrentLine,
+		Calls:       append([]int(nil), cursor.Calls...),
+		Fingerprint: p.scenarioFingerprint(),
+	}
 	state.Conditions = make([]KAGConditionState, len(p.conditions))
 	for i, condition := range p.conditions {
 		state.Conditions[i] = KAGConditionState{ParentActive: condition.parentActive, BranchTaken: condition.branchTaken, Active: condition.active}
@@ -222,8 +226,6 @@ func (p *KAGParser) storeState(includeDefinitions, includeCrossCalls bool) KAGSt
 	for i, frames := range p.macroCalls {
 		state.MacroCalls[i] = storeKAGMacroFrames(frames)
 	}
-	state.MacroDefinitions = nil
-	state.ParamMacroDefinitions = nil
 	if includeDefinitions {
 		state.MacroDefinitions = make(map[string][]kag.Token, len(p.macroDefs))
 		for name, tokens := range p.macroDefs {
@@ -234,7 +236,6 @@ func (p *KAGParser) storeState(includeDefinitions, includeCrossCalls bool) KAGSt
 			state.ParamMacroDefinitions[name] = append([]kag.Attribute(nil), attributes...)
 		}
 	}
-	state.CrossScenarioCalls = nil
 	if includeCrossCalls {
 		state.CrossScenarioCalls = make([]KAGScenarioCallState, len(p.crossCalls))
 		for i, frame := range p.crossCalls {
@@ -464,7 +465,7 @@ func (p *KAGParser) RestoreObject(value any) error {
 		// one. An inline scenario with the same storage name and fingerprint
 		// is already loaded, so restore works without a storage device.
 		current := p.parser.Scenario()
-		if p.StorageName() != state.Storage || len(current.Tokens) == 0 || scenarioFingerprint(current) != state.Fingerprint {
+		if p.StorageName() != state.Storage || len(current.Tokens) == 0 || p.scenarioFingerprint() != state.Fingerprint {
 			if err := p.LoadScenario(state.Storage, ""); err != nil {
 				return fmt.Errorf("load KAG restore scenario %q: %w", state.Storage, err)
 			}
@@ -529,7 +530,7 @@ func (p *KAGParser) restoreLocalState(state KAGState) error {
 	if state.Storage != "" && state.Storage != scenario.Storage {
 		return fmt.Errorf("KAG state belongs to storage %q, parser uses %q", state.Storage, scenario.Storage)
 	}
-	if state.Fingerprint != "" && state.Fingerprint != scenarioFingerprint(scenario) && state.Fingerprint != legacyScenarioFingerprint(scenario) {
+	if state.Fingerprint != "" && state.Fingerprint != p.scenarioFingerprint() && state.Fingerprint != legacyScenarioFingerprint(scenario) {
 		return fmt.Errorf("KAG state belongs to a different scenario")
 	}
 	if len(state.Conditions) > 128 || len(state.ConditionCalls) > 128 {
@@ -572,7 +573,6 @@ func (p *KAGParser) restoreLocalState(state KAGState) error {
 	}); err != nil {
 		return err
 	}
-	p.state = newKAGState(scenario)
 	p.ended = state.Ended
 	p.conditions = make([]kagCondition, len(state.Conditions))
 	for i, condition := range state.Conditions {

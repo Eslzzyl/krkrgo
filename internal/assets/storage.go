@@ -8,10 +8,12 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eslzzyl/krkrgo/internal/core"
@@ -24,19 +26,20 @@ var ErrUnsupportedStorageMedia = errors.New("unsupported storage media")
 // Storage resolves loose files and mounted XP3 archives. Later archives and
 // later search paths override earlier ones; loose files override archives.
 type Storage struct {
-	Project           string
-	Archives          []*Archive
-	Catalog           map[string]int
-	limits            core.Limits
-	searchPaths       []string
-	imageCache        imageDecodeCache
-	graphicCache      graphicCache
-	psbMediaMu        sync.RWMutex
-	psbMediaDomains   map[string]struct{}
-	psbMediaResources map[string][]byte
-	psdMediaMu        sync.RWMutex
-	psdMediaLoadMu    sync.Mutex
-	psdMediaDocuments map[string]*psdMediaDocument
+	Project              string
+	Archives             []*Archive
+	Catalog              map[string]int
+	limits               core.Limits
+	searchPaths          []string
+	imageCache           imageDecodeCache
+	graphicCache         graphicCache
+	graphicLookupVersion atomic.Uint64
+	psbMediaMu           sync.RWMutex
+	psbMediaDomains      map[string]struct{}
+	psbMediaResources    map[string][]byte
+	psdMediaMu           sync.RWMutex
+	psdMediaLoadMu       sync.Mutex
+	psdMediaDocuments    map[string]*psdMediaDocument
 
 	filterMu           sync.RWMutex
 	extractionFilter   ExtractionFilter
@@ -62,10 +65,27 @@ type directoryEntry struct {
 	collision bool
 }
 
+// statWithIdentity records size, timestamps and identity from one handle on
+// Windows. Stat alone defers its identity lookup until SameFile, which opens
+// the path again and may observe a replacement instead of the reported file.
+func statWithIdentity(path string) (os.FileInfo, error) {
+	if runtime.GOOS == "windows" {
+		if file, err := os.Open(path); err == nil {
+			info, err := file.Stat()
+			_ = file.Close()
+			if err == nil {
+				return info, nil
+			}
+		} else if os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	return os.Stat(path)
+}
+
 func sameDirectoryMetadata(old, current os.FileInfo) bool {
-	return os.SameFile(old, current) && old.IsDir() == current.IsDir() &&
-		old.Mode() == current.Mode() && old.Size() == current.Size() &&
-		old.ModTime().Equal(current.ModTime())
+	return old.Mode() == current.Mode() && old.Size() == current.Size() &&
+		old.ModTime().Equal(current.ModTime()) && os.SameFile(old, current)
 }
 
 func (s *Storage) directoryEntries(path string, info os.FileInfo) (map[string]directoryEntry, error) {
@@ -118,7 +138,12 @@ func (s *Storage) directoryEntries(path string, info os.FileInfo) (map[string]di
 	return indexed, nil
 }
 
+// GraphicLookupVersion changes when a storage operation invalidates resolution
+// indexes or changes the archive and auto-path search order.
+func (s *Storage) GraphicLookupVersion() uint64 { return s.graphicLookupVersion.Load() }
+
 func (s *Storage) clearDirectoryIndexes() {
+	s.graphicLookupVersion.Add(1)
 	s.directoryMu.Lock()
 	s.directories = nil
 	s.cacheProject = s.Project
@@ -367,19 +392,30 @@ func (s *Storage) NormalizeStorageName(name string) (string, error) {
 	return s.normalize(name, false)
 }
 
-// ClearCache discards cached XP3 segment, decoded-image, and processed-graphic data.
+// ClearCache discards storage indexes and cached resource data.
 func (s *Storage) ClearCache() {
 	if s == nil {
 		return
 	}
+	s.ClearStorageLookupCache()
+	s.ClearGraphicCache()
+	s.ClearPSDMediaCache()
+}
+
+// ClearStorageLookupCache releases directory indexes and mounted XP3 segments.
+func (s *Storage) ClearStorageLookupCache() {
 	for _, archive := range s.Archives {
 		if archive != nil {
 			archive.ClearCache()
 		}
 	}
+	s.clearDirectoryIndexes()
+}
+
+// ClearGraphicCache releases decoded pixel and processed graphic entries.
+func (s *Storage) ClearGraphicCache() {
 	s.imageCache.clear()
-	s.ClearPSDMediaCache()
-	s.clearResolutionCaches()
+	s.graphicCache.clear()
 }
 
 // FullPath returns a normalized file-media storage name. Relative names are
@@ -708,6 +744,11 @@ func (s *Storage) archiveLocation(name string) (int, string, bool) {
 }
 
 func (s *Storage) Resolve(name string) (string, error) {
+	var lookup storageCandidateLookup
+	return s.resolve(name, &lookup)
+}
+
+func (s *Storage) resolve(name string, lookup *storageCandidateLookup) (string, error) {
 	if resolved, found, handled, err := s.resolvePSBMedia(name); handled {
 		if err != nil {
 			return "", err
@@ -730,7 +771,7 @@ func (s *Storage) Resolve(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if ok, err := s.contains(n); err != nil {
+	if ok, err := s.contains(n, lookup); err != nil {
 		return "", err
 	} else if ok {
 		return n, nil
@@ -743,7 +784,7 @@ func (s *Storage) Resolve(name string) (string, error) {
 				sep = ""
 			}
 			candidate := path + sep + n
-			if ok, err := s.contains(candidate); err != nil {
+			if ok, err := s.contains(candidate, lookup); err != nil {
 				return "", err
 			} else if ok {
 				return candidate, nil
@@ -753,11 +794,11 @@ func (s *Storage) Resolve(name string) (string, error) {
 	return "", fmt.Errorf("%w: %s", ErrNotFound, n)
 }
 
-func (s *Storage) contains(name string) (bool, error) {
+func (s *Storage) contains(name string, lookup *storageCandidateLookup) (bool, error) {
 	if _, _, ok := s.archiveLocation(name); ok {
 		return true, nil
 	}
-	path, err := s.loosePath(name)
+	path, err := s.loosePathWithLookup(name, lookup)
 	if err != nil {
 		return false, err
 	}
@@ -782,7 +823,7 @@ func (s *Storage) exactLoosePath(name string) (string, bool) {
 	} else if err != nil {
 		return "", false
 	}
-	canonical, err := filepath.EvalSymlinks(candidate)
+	canonical, err := core.ResolveExistingPath(candidate)
 	if err != nil || !within(s.Project, canonical) {
 		return "", false
 	}
@@ -798,6 +839,10 @@ func (s *Storage) exactLoosePath(name string) (string, bool) {
 // project-relative names first try an exact path to avoid scanning each
 // directory when the on-disk spelling already matches.
 func (s *Storage) loosePath(name string) (string, error) {
+	return s.loosePathWithLookup(name, nil)
+}
+
+func (s *Storage) loosePathWithLookup(name string, lookup *storageCandidateLookup) (string, error) {
 	if s != nil && s.backend != nil {
 		path, _, found, err := s.contentLoosePath(name)
 		if err != nil {
@@ -820,40 +865,20 @@ func (s *Storage) loosePath(name string) (string, error) {
 		if component == "" {
 			continue
 		}
-		st, err := os.Stat(path)
+		entries, err := lookup.index(s, path)
 		if err != nil {
-			if os.IsNotExist(err) {
-				return "", nil
-			}
 			return "", err
 		}
-		if !st.IsDir() {
+		if entries == nil {
 			return "", nil
 		}
-		entries, err := s.directoryEntries(path, st)
-		if err != nil {
-			return "", err
-		}
-		entry, ok := entries[asciiLower(component)]
-		if ok && entry.collision {
-			return "", fmt.Errorf("ambiguous case-insensitive storage name: %s", name)
-		}
-		match := ""
-		if ok {
-			match = entry.name
-		}
-		if match == "" {
+		path, err = s.resolveDirectoryComponent(path, component, name, entries)
+		if errors.Is(err, ErrNotFound) {
 			return "", nil
 		}
-		path = filepath.Join(path, match)
-		canonical, err := filepath.EvalSymlinks(path)
 		if err != nil {
 			return "", err
 		}
-		if !within(s.Project, canonical) {
-			return "", fmt.Errorf("storage symlink escapes game directory: %s", name)
-		}
-		path = canonical
 	}
 	st, err := os.Stat(path)
 	if err != nil {
@@ -957,7 +982,8 @@ func (s *Storage) ReadFirstExisting(names []string) (string, []byte, error) {
 		return "", nil, ErrNotFound
 	}
 	if s.backend == nil && len(s.searchPaths) > 0 {
-		if name, data, found, fallback, err := s.readFirstLooseExistingWithSearchPaths(names, nil); err != nil {
+		var lookup storageCandidateLookup
+		if name, data, found, fallback, err := s.readFirstLooseExistingWithSearchPaths(names, nil, &lookup); err != nil {
 			return "", nil, err
 		} else if found {
 			return name, data, nil
@@ -993,42 +1019,93 @@ func (s *Storage) ReadFirstExisting(names []string) (string, []byte, error) {
 	return "", nil, ErrNotFound
 }
 
-func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string, probe func(int, string) bool) (string, []byte, bool, bool, error) {
-	type candidate struct {
-		normalized string
-		directory  string
-		base       string
-	}
-	candidates := make([]candidate, 0, len(names))
-	fallback := false
-	for _, name := range names {
-		normalized, err := s.normalize(name, false)
-		if err != nil || strings.ContainsRune(normalized, '>') ||
-			filepath.IsAbs(filepath.FromSlash(normalized)) {
-			fallback = true
-			continue
+type storageSearchRoot struct {
+	name         string
+	archiveIndex int
+	memberPrefix string
+}
+
+// storageCandidateLookup holds a directory view for one batch of lookups.
+// directories maps normalized names to canonical paths (empty for missing).
+type storageCandidateLookup struct {
+	roots       []storageSearchRoot
+	directories map[string]string
+	entries     map[string]map[string]directoryEntry
+}
+
+// index shares directory metadata across candidate paths. A nil receiver
+// resolves a single path without retaining a per-pass index.
+func (l *storageCandidateLookup) index(s *Storage, path string) (map[string]directoryEntry, error) {
+	if l != nil {
+		if entries, checked := l.entries[path]; checked {
+			return entries, nil
 		}
-		directory := path.Dir(normalized)
-		if directory == "." {
+	}
+	info, err := statWithIdentity(path)
+	var entries map[string]directoryEntry
+	switch {
+	case os.IsNotExist(err):
+	case err != nil:
+		return nil, err
+	case info.IsDir():
+		entries, err = s.directoryEntries(path, info)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if l != nil {
+		if l.entries == nil {
+			l.entries = make(map[string]map[string]directoryEntry)
+		}
+		l.entries[path] = entries
+	}
+	return entries, nil
+}
+
+// directory reuses each resolved ancestor and its entries across search roots.
+func (l *storageCandidateLookup) directory(s *Storage, name, requested string) (string, error) {
+	if directory, checked := l.directories[name]; checked {
+		return directory, nil
+	}
+	directory := s.Project
+	if name != "" {
+		parentName, component := "", name
+		if sep := strings.LastIndexByte(name, '/'); sep >= 0 {
+			parentName, component = name[:sep], name[sep+1:]
+		}
+		parent, err := l.directory(s, parentName, requested)
+		if err != nil {
+			return "", err
+		}
+		directory = parent
+		if parent != "" && component != "" {
+			directory, err = s.resolveDirectoryComponent(parent, component, requested, l.entries[parent])
+			if errors.Is(err, ErrNotFound) || os.IsNotExist(err) {
+				directory = ""
+			} else if err != nil {
+				return "", err
+			}
+		}
+	}
+	if directory != "" {
+		entries, err := l.index(s, directory)
+		if err != nil {
+			return "", err
+		}
+		if entries == nil {
 			directory = ""
 		}
-		candidates = append(candidates, candidate{
-			normalized: normalized,
-			directory:  directory,
-			base:       path.Base(normalized),
-		})
 	}
-	type searchRoot struct {
-		name         string
-		archive      bool
-		archiveIndex int
-		memberPrefix string
-	}
-	roots := make([]searchRoot, 1, len(s.searchPaths)+1)
-	roots[0] = searchRoot{archiveIndex: -1}
+	l.directories[name] = directory
+	return directory, nil
+}
+
+func (s *Storage) candidateSearchRoots() []storageSearchRoot {
+	roots := make([]storageSearchRoot, 1, len(s.searchPaths)+1)
+	roots[0].archiveIndex = -1
 	for index := len(s.searchPaths) - 1; index >= 0; index-- {
 		searchPath := s.searchPaths[index]
-		root := searchRoot{name: searchPath, archiveIndex: -1}
+		root := storageSearchRoot{name: searchPath, archiveIndex: -1}
 		if separator := strings.IndexByte(searchPath, '>'); separator >= 0 {
 			archive, ok := s.archiveIndex(searchPath[:separator])
 			if !ok {
@@ -1036,23 +1113,38 @@ func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string, probe fu
 				// resources; skipping it must not fall through to archive 0.
 				continue
 			}
-			root.archive = true
 			root.memberPrefix = searchPath[separator+1:]
 			root.archiveIndex = archive
 		}
 		roots = append(roots, root)
 	}
-	directories := make(map[string]string, len(roots))
-	directoryResolved := make(map[string]bool, len(roots))
-	entries := make(map[string]map[string]directoryEntry, len(roots))
-	for _, candidate := range candidates {
-		for _, root := range roots {
-			if root.archive {
+	return roots
+}
+
+func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string, probe func(int, string) bool, lookup *storageCandidateLookup) (string, []byte, bool, bool, error) {
+	if lookup.roots == nil {
+		lookup.roots = s.candidateSearchRoots()
+		lookup.directories = make(map[string]string, len(lookup.roots))
+	}
+	fallback := false
+	for _, name := range names {
+		normalized, err := s.normalize(name, false)
+		if err != nil || strings.ContainsRune(normalized, '>') || filepath.IsAbs(filepath.FromSlash(normalized)) {
+			fallback = true
+			continue
+		}
+		candidateDir := path.Dir(normalized)
+		if candidateDir == "." {
+			candidateDir = ""
+		}
+		base := asciiLower(path.Base(normalized))
+		for _, root := range lookup.roots {
+			if root.archiveIndex >= 0 {
 				member := root.memberPrefix
 				if member != "" {
 					member += "/"
 				}
-				member += candidate.normalized
+				member += normalized
 				archive := s.Archives[root.archiveIndex]
 				if _, ok := archive.Entries[member]; !ok {
 					continue
@@ -1061,37 +1153,37 @@ func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string, probe fu
 					if !probe(root.archiveIndex, member) {
 						return "", nil, false, true, ErrUnsupported
 					}
-					return candidate.normalized, nil, true, fallback, nil
+					return normalized, nil, true, fallback, nil
 				}
 				data, err := archive.Read(member)
 				if err == nil {
-					return candidate.normalized, data, true, fallback, nil
+					return normalized, data, true, fallback, nil
 				}
 				if !errors.Is(err, ErrNotFound) {
 					return "", nil, false, fallback, err
 				}
 				continue
 			}
-			archiveName := candidate.normalized
+			archiveName := normalized
 			if root.name != "" {
-				archiveName = strings.TrimSuffix(root.name, "/") + "/" + candidate.normalized
+				archiveName = strings.TrimSuffix(root.name, "/") + "/" + normalized
 			}
 			if index, member, ok := s.archiveLocation(archiveName); ok {
 				if probe != nil {
 					if !probe(index, member) {
 						return "", nil, false, true, ErrUnsupported
 					}
-					return candidate.normalized, nil, true, fallback, nil
+					return normalized, nil, true, fallback, nil
 				}
 				data, err := s.Archives[index].Read(member)
 				if err == nil {
-					return candidate.normalized, data, true, fallback, nil
+					return normalized, data, true, fallback, nil
 				}
 				if !errors.Is(err, ErrNotFound) {
 					return "", nil, false, fallback, err
 				}
 			}
-			directoryName := candidate.directory
+			directoryName := candidateDir
 			if root.name != "" {
 				if directoryName == "" {
 					directoryName = root.name
@@ -1099,52 +1191,29 @@ func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string, probe fu
 					directoryName = root.name + "/" + directoryName
 				}
 			}
-			if !directoryResolved[directoryName] {
-				directoryResolved[directoryName] = true
-				directory, resolveErr := s.resolveDirectory(directoryName)
-				if resolveErr != nil {
-					if errors.Is(resolveErr, ErrNotFound) || os.IsNotExist(resolveErr) {
-						continue
-					}
-					return "", nil, false, fallback, resolveErr
-				}
-				directories[directoryName] = directory
+			directory, err := lookup.directory(s, directoryName, directoryName)
+			if err != nil {
+				return "", nil, false, fallback, err
 			}
-			directory := directories[directoryName]
 			if directory == "" {
 				continue
 			}
-			index, ok := entries[directory]
-			if !ok {
-				info, statErr := os.Stat(directory)
-				if statErr != nil {
-					if os.IsNotExist(statErr) {
-						continue
-					}
-					return "", nil, false, fallback, statErr
-				}
-				index, statErr = s.directoryEntries(directory, info)
-				if statErr != nil {
-					return "", nil, false, fallback, statErr
-				}
-				entries[directory] = index
-			}
-			entry, ok := index[asciiLower(candidate.base)]
+			entry, ok := lookup.entries[directory][base]
 			if !ok {
 				continue
 			}
 			if entry.collision {
 				return "", nil, false, fallback,
-					fmt.Errorf("ambiguous case-insensitive storage name: %s", candidate.normalized)
+					fmt.Errorf("ambiguous case-insensitive storage name: %s", normalized)
 			}
 			candidatePath := filepath.Join(directory, entry.name)
-			canonical, err := filepath.EvalSymlinks(candidatePath)
+			canonical, err := core.ResolveExistingPath(candidatePath)
 			if err != nil {
 				return "", nil, false, fallback, err
 			}
 			if !within(s.Project, canonical) {
 				return "", nil, false, fallback,
-					fmt.Errorf("storage symlink escapes game directory: %s", candidate.normalized)
+					fmt.Errorf("storage symlink escapes game directory: %s", normalized)
 			}
 			info, err := os.Stat(canonical)
 			if err != nil {
@@ -1163,7 +1232,7 @@ func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string, probe fu
 			if err != nil {
 				return "", nil, false, fallback, err
 			}
-			return candidate.normalized, data, true, fallback, nil
+			return normalized, data, true, fallback, nil
 		}
 	}
 	return "", nil, false, fallback, nil
@@ -1496,7 +1565,8 @@ func (s *Storage) readDirPath(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return s.resolveDirectory(normalized)
+	canonical, _, err := s.resolveDirectory(normalized)
+	return canonical, err
 }
 
 // resolveDirectory maps a normalized, project-relative directory name to its
@@ -1504,48 +1574,54 @@ func (s *Storage) readDirPath(name string) (string, error) {
 // case-insensitive lookup and rechecks every resolved component against the
 // canonical project root, so neither ".." nor a symlinked component can escape
 // the project.
-func (s *Storage) resolveDirectory(name string) (string, error) {
+func (s *Storage) resolveDirectory(name string) (string, os.FileInfo, error) {
 	path := s.Project
 	for _, component := range strings.Split(name, "/") {
 		if component == "" {
 			continue
 		}
-		info, err := os.Stat(path)
+		info, err := statWithIdentity(path)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if !info.IsDir() {
-			return "", fmt.Errorf("%w: %s", ErrNotFound, name)
+			return "", nil, fmt.Errorf("%w: %s", ErrNotFound, name)
 		}
 		entries, err := s.directoryEntries(path, info)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
-		entry, ok := entries[asciiLower(component)]
-		if !ok {
-			return "", fmt.Errorf("%w: %s", ErrNotFound, name)
-		}
-		if entry.collision {
-			return "", fmt.Errorf("ambiguous case-insensitive storage name: %s", name)
-		}
-		path = filepath.Join(path, entry.name)
-		canonical, err := filepath.EvalSymlinks(path)
+		path, err = s.resolveDirectoryComponent(path, component, name, entries)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
-		if !within(s.Project, canonical) {
-			return "", fmt.Errorf("storage symlink escapes game directory: %s", name)
-		}
-		path = canonical
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if !info.IsDir() {
+		return "", nil, fmt.Errorf("%w: %s", ErrNotFound, name)
+	}
+	return path, info, nil
+}
+
+func (s *Storage) resolveDirectoryComponent(parent, component, name string, entries map[string]directoryEntry) (string, error) {
+	entry, ok := entries[asciiLower(component)]
+	if !ok {
 		return "", fmt.Errorf("%w: %s", ErrNotFound, name)
 	}
-	return path, nil
+	if entry.collision {
+		return "", fmt.Errorf("ambiguous case-insensitive storage name: %s", name)
+	}
+	canonical, err := core.ResolveExistingPath(filepath.Join(parent, entry.name))
+	if err != nil {
+		return "", err
+	}
+	if !within(s.Project, canonical) {
+		return "", fmt.Errorf("storage symlink escapes game directory: %s", name)
+	}
+	return canonical, nil
 }
 
 func storageRelativeCaseInsensitive(path, root string) (string, bool) {

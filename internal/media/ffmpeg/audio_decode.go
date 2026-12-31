@@ -31,10 +31,14 @@ func (l *Loader) DecodeAudioBytes(name string, data []byte, maxFrames int) (PCM,
 		return PCM{}, err
 	}
 	defer decoder.Close()
-	return decoder.decodeAllAudio(maxFrames)
+	return decoder.DecodePCM(maxFrames)
 }
 
-func (d *Decoder) decodeAllAudio(maxFrames int) (PCM, error) {
+// DecodePCM decodes the opened audio stream to signed 16-bit samples.
+func (d *Decoder) DecodePCM(maxFrames int) (PCM, error) {
+	if maxFrames < 0 {
+		return PCM{}, fmt.Errorf("%w: negative audio frame limit", ErrMalformed)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {

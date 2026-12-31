@@ -104,7 +104,15 @@ func serviceProjectPath(s *Services) string {
 	return s.Storage.Project
 }
 
-func saveStorageName(project, root, name string) (string, error) {
+// savePathResolver shares the root mapping across one batch of candidate names.
+// Use a new resolver for a later lookup so root changes remain visible.
+type savePathResolver struct {
+	project, root string
+	projectPrefix string
+	prefixKnown   bool
+}
+
+func (r *savePathResolver) name(name string) (string, error) {
 	name = strings.ReplaceAll(name, `\`, "/")
 	if strings.HasPrefix(name, "/") && !strings.HasPrefix(name, "//") {
 		name = strings.TrimPrefix(name, "/")
@@ -112,7 +120,7 @@ func saveStorageName(project, root, name string) (string, error) {
 	candidate := core.LocalStorageNativePath(name)
 	candidatePath := filepath.FromSlash(candidate)
 	if filepath.IsAbs(candidatePath) {
-		for _, base := range []string{root, project} {
+		for _, base := range []string{r.root, r.project} {
 			if base == "" {
 				continue
 			}
@@ -139,7 +147,11 @@ func saveStorageName(project, root, name string) (string, error) {
 	// path from script names such as "savedata/data_quick_01.bmp". Drop that
 	// prefix before joining the root so the file is not nested one level
 	// deeper than the absolute URI the game also uses.
-	if prefix := saveRootProjectPrefix(project, root); prefix != "" {
+	if !r.prefixKnown {
+		r.projectPrefix = saveRootProjectPrefix(r.project, r.root)
+		r.prefixKnown = true
+	}
+	if prefix := r.projectPrefix; prefix != "" {
 		if n == prefix {
 			n = ""
 		} else if strings.HasPrefix(n, prefix+"/") {
@@ -163,15 +175,20 @@ func saveRootProjectPrefix(project, root string) string {
 }
 
 func saveStoragePath(project, root, name string) (string, string, error) {
-	if root == "" {
+	resolver := savePathResolver{project: project, root: root}
+	return resolver.path(name)
+}
+
+func (r *savePathResolver) path(name string) (string, string, error) {
+	if r.root == "" {
 		return "", "", fmt.Errorf("%w: nil save storage", ErrSavePath)
 	}
-	n, err := saveStorageName(project, root, name)
+	n, err := r.name(name)
 	if err != nil {
 		return "", "", err
 	}
-	path := filepath.Join(root, filepath.FromSlash(n))
-	rootAbs, err := filepath.Abs(root)
+	path := filepath.Join(r.root, filepath.FromSlash(n))
+	rootAbs, err := filepath.Abs(r.root)
 	if err != nil {
 		return "", "", err
 	}
@@ -324,6 +341,10 @@ func (s *SaveStorage) Read(name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.readLocal(n, path)
+}
+
+func (s *SaveStorage) readLocal(n, path string) ([]byte, error) {
 	if err := s.checkParent(path); err != nil {
 		return nil, err
 	}

@@ -195,7 +195,7 @@ func TestDrainRetriesNullPacketAfterEAGAIN(t *testing.T) {
 		}
 	}
 
-	pcm, err := decoder.decodeAllAudio(2)
+	pcm, err := decoder.DecodePCM(2)
 	if err != nil {
 		t.Fatalf("decode all audio = %v", err)
 	}

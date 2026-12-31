@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -37,11 +38,12 @@ func supportedLayerImageExtension(ext string) bool {
 }
 
 func (s *Services) readLayerImage(name string) ([]byte, error) {
-	_, data, err := s.readLayerImageResolved(name)
+	overlay := s.layerImageOverlay()
+	_, data, err := s.readLayerImageResolved(name, &overlay)
 	return data, err
 }
 
-func (s *Services) readLayerImageResolved(name string) (string, []byte, error) {
+func (s *Services) readLayerImageResolved(name string, overlay *layerImageOverlayLookup) (string, []byte, error) {
 	if name == "" {
 		return "", nil, fmt.Errorf("empty storage name")
 	}
@@ -56,7 +58,7 @@ func (s *Services) readLayerImageResolved(name string) (string, []byte, error) {
 		return name, data, nil
 	}
 
-	resolved, data, err := s.readFirstLayerImage(layerImageMainCandidates(name))
+	resolved, data, err := s.readFirstLayerImage(layerImageMainCandidates(name), overlay)
 	if err != nil {
 		return "", nil, fmt.Errorf("Layer.loadImages graphic %q: %w", name, err)
 	}
@@ -67,17 +69,16 @@ func (s *Services) readLayerImageResolved(name string) (string, []byte, error) {
 	return resolved, data, nil
 }
 
-func (s *Services) readFirstLayerImage(candidates []string) (string, []byte, error) {
+func (s *Services) readFirstLayerImage(candidates []string, overlay *layerImageOverlayLookup) (string, []byte, error) {
 	if len(candidates) == 0 {
 		return "", nil, assets.ErrNotFound
 	}
-	if s.SaveDir != "" {
-		save := s.storagesOverlaySave()
+	if overlay.save != nil {
 		for _, candidate := range candidates {
 			if strings.ContainsRune(candidate, '>') {
 				continue
 			}
-			data, err := save.Read(candidate)
+			data, err := overlay.read(candidate)
 			if err == nil {
 				return candidate, data, nil
 			}
@@ -119,8 +120,8 @@ func layerImageSidecarCandidates(name, suffix string) []string {
 	return candidates
 }
 
-func (s *Services) readLayerImageSidecar(name, suffix string) (string, []byte, error) {
-	resolved, data, err := s.readFirstLayerImage(layerImageSidecarCandidates(name, suffix))
+func (s *Services) readLayerImageSidecar(name, suffix string, overlay *layerImageOverlayLookup) (string, []byte, error) {
+	resolved, data, err := s.readFirstLayerImage(layerImageSidecarCandidates(name, suffix), overlay)
 	if err != nil {
 		return "", nil, err
 	}
@@ -131,28 +132,71 @@ func (s *Services) readLayerImageSidecar(name, suffix string) (string, []byte, e
 	return resolved, data, nil
 }
 
-// An overlay with any candidate (or an uncertain lookup) must use the normal
-// reader. Checking absence does not read the image or change error ordering.
-func (s *Services) layerImageOverlayAbsent(candidates []string) bool {
+// layerImageOverlayLookup shares the root mapping and parent check among
+// candidates in one graphics lookup. A directory snapshot can rule out names;
+// present or uncertain targets still use the ordinary checked lookup.
+type layerImageOverlayLookup struct {
+	save          *SaveStorage
+	paths         savePathResolver
+	checkedParent string
+	entries       map[string]struct{}
+}
+
+func (s *Services) layerImageOverlay() layerImageOverlayLookup {
 	if s.SaveDir == "" {
-		return true
+		return layerImageOverlayLookup{}
 	}
 	save := s.storagesOverlaySave()
-	if save.Backend != nil {
+	return layerImageOverlayLookup{save: save, paths: savePathResolver{project: save.Project, root: save.Root}}
+}
+
+func (l *layerImageOverlayLookup) read(name string) ([]byte, error) {
+	if l.save.Backend != nil {
+		return l.save.Read(name)
+	}
+	normalized, path, err := l.paths.path(name)
+	if err != nil {
+		return nil, err
+	}
+	return l.save.readLocal(normalized, path)
+}
+
+// A present candidate or an uncertain lookup uses the normal reader, which
+// preserves error ordering.
+func (l *layerImageOverlayLookup) absent(candidates []string) bool {
+	if l.save == nil {
+		return true
+	}
+	if l.save.Backend != nil {
 		return false
 	}
 	for _, candidate := range candidates {
 		if strings.ContainsRune(candidate, '>') {
 			continue
 		}
-		_, path, err := save.path(candidate)
+		_, path, err := l.paths.path(candidate)
 		if errors.Is(err, ErrInvalidSaveName) {
 			continue
 		}
-		if err != nil || save.checkParent(path) != nil {
+		if err != nil {
 			return false
 		}
-		_, err = save.target(path)
+		if parent := filepath.Dir(path); parent != l.checkedParent {
+			if l.save.checkParent(path) != nil {
+				return false
+			}
+			l.checkedParent = parent
+			l.entries = imageOverlayDirectory(parent)
+		}
+		if l.entries != nil {
+			base := filepath.Base(path)
+			if plainImageOverlayBasename(base) {
+				if _, found := l.entries[strings.ToLower(base)]; !found {
+					continue
+				}
+			}
+		}
+		_, err = l.save.target(path)
 		if !os.IsNotExist(err) {
 			return false
 		}
@@ -161,25 +205,44 @@ func (s *Services) layerImageOverlayAbsent(candidates []string) bool {
 }
 
 func (s *Services) layerImageArchiveCacheKey(name string, key uint32) (assets.GraphicCacheKey, string, bool) {
+	batch := s.activeImageLookupBatch(name)
+	if batch != nil {
+		if entry, ok := batch.entries[name]; ok {
+			if entry.versions.Unchanged() {
+				return assets.GraphicCacheKey{Name: entry.identity, ColorKey: key}, entry.resolved, true
+			}
+			batch.disable()
+			batch = nil
+		}
+	}
+	return s.probeLayerImageArchive(name, key, batch)
+}
+
+func (s *Services) probeLayerImageArchive(name string, key uint32, batch *imageLookupBatch) (assets.GraphicCacheKey, string, bool) {
+	overlay := s.layerImageOverlay()
 	main := layerImageMainCandidates(name)
-	if !s.layerImageOverlayAbsent(main) {
+	if !overlay.absent(main) {
 		return assets.GraphicCacheKey{}, "", false
 	}
-	resolved, mainVersion, found, eligible := s.Storage.GraphicArchiveProbe(main, extractStorageExt(name) == "")
+	lookup := s.Storage.NewGraphicArchiveLookup()
+	resolved, mainVersion, found, eligible := lookup.Probe(main, extractStorageExt(name) == "")
 	if !eligible || !found || !supportedLayerImageExtension(strings.ToLower(extractStorageExt(resolved))) {
 		return assets.GraphicCacheKey{}, "", false
 	}
 	mask := layerImageSidecarCandidates(resolved, "_m")
 	province := layerImageSidecarCandidates(resolved, "_p")
-	if !s.layerImageOverlayAbsent(mask) || !s.layerImageOverlayAbsent(province) {
+	if !overlay.absent(mask) || !overlay.absent(province) {
 		return assets.GraphicCacheKey{}, "", false
 	}
-	_, maskVersion, _, maskEligible := s.Storage.GraphicArchiveProbe(mask, true)
-	_, provinceVersion, _, provinceEligible := s.Storage.GraphicArchiveProbe(province, true)
+	_, maskVersion, _, maskEligible := lookup.Probe(mask, true)
+	_, provinceVersion, _, provinceEligible := lookup.Probe(province, true)
 	if !maskEligible || !provinceEligible {
 		return assets.GraphicCacheKey{}, "", false
 	}
 	identity := fmt.Sprintf("%q:%q:%q:%q:%q", name, resolved, mainVersion, maskVersion, provinceVersion)
+	if batch != nil && len(batch.entries) < 256 && batch.watch.unchanged() {
+		batch.entries[name] = imageLookupEntry{identity: identity, resolved: resolved, versions: lookup.Versions()}
+	}
 	return assets.GraphicCacheKey{Name: identity, ColorKey: key}, resolved, true
 }
 
@@ -334,8 +397,10 @@ func (s *Services) layerLoadImages(vm *tjs.VM, layer *Layer, id tjs.ObjectID, ar
 	}
 	var data []byte
 	var err error
+	var overlay layerImageOverlayLookup
 	if !cacheHit {
-		resolvedName, data, err = s.readLayerImageResolved(name)
+		overlay = s.layerImageOverlay()
+		resolvedName, data, err = s.readLayerImageResolved(name, &overlay)
 		if err != nil {
 			return tjs.VoidValue, fmt.Errorf("Layer.loadImages %q: %w", name, err)
 		}
@@ -365,8 +430,8 @@ func (s *Services) layerLoadImages(vm *tjs.VM, layer *Layer, id tjs.ObjectID, ar
 		}()
 		var maskData, provinceData []byte
 		var maskErr, provinceErr error
-		_, maskData, maskErr = s.readLayerImageSidecar(resolvedName, "_m")
-		_, provinceData, provinceErr = s.readLayerImageSidecar(resolvedName, "_p")
+		_, maskData, maskErr = s.readLayerImageSidecar(resolvedName, "_m", &overlay)
+		_, provinceData, provinceErr = s.readLayerImageSidecar(resolvedName, "_p", &overlay)
 		result := <-decodeDone
 		decoded, decodeErr = result.image, result.err
 		decodeTime = time.Since(decodeStarted)
@@ -456,7 +521,7 @@ func (s *Services) layerLoadImages(vm *tjs.VM, layer *Layer, id tjs.ObjectID, ar
 		}
 		if cacheEligible {
 			// The archive must still be the version observed before reading.
-			if current, _, ok := s.layerImageArchiveCacheKey(name, key); ok && current == cacheKey {
+			if current, _, ok := s.probeLayerImageArchive(name, key, nil); ok && current == cacheKey {
 				s.Storage.GraphicCachePut(cacheKey, assets.GraphicCacheEntry{
 					Width:    decoded.Width,
 					Height:   decoded.Height,
