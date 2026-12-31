@@ -136,7 +136,37 @@ return postfix * 100 + prefix * 10 + a[0];
 }
 
 func TestControlFlowForContinueAndBreak(t *testing.T) {
-	assertControlFlowInteger(t, "for-control.tjs", `var n=0; for(var i=0;i<8;i++){if(i==2)continue; if(i==5)break; n+=i;} return n;`, 300, 8)
+	assertControlFlowInteger(t, "for-control.tjs", `
+var i = 7, n = 0;
+for (var i = 0; i < 8; i++) {
+    if (i == 2) continue;
+    if (i == 5) break;
+    n += i;
+}
+return i * 10 + n;
+`, 300, 78)
+}
+
+func TestControlFlowNestedForPreservesOuterIndex(t *testing.T) {
+	assertControlFlowInteger(t, "for-shadow-index.tjs", `
+var bases = [%[value:10], %[value:20]];
+var sum = 0;
+for (var i = 0; i < bases.count; i++) if (bases[i]) with (bases[i]) {
+    for (var i = 0; i < 3; i++) {}
+    sum += bases[i].value;
+}
+return sum;
+`, 500, 30)
+}
+
+func TestControlFlowForInitializerScopeOnFalseCondition(t *testing.T) {
+	assertControlFlowInteger(t, "for-initializer-scope.tjs", `
+var i = 9;
+for (var i = 0; i < 0; i++) i = 1;
+var before = i;
+for (i = 0; i < 2; i++) {}
+return before * 10 + i;
+`, 300, 92)
 }
 
 func TestControlFlowNestedLoopUsesNearestControl(t *testing.T) {

@@ -2804,6 +2804,8 @@ func (c *compiler) forStatement(loc core.SourceLocation) error {
 	if e := c.p.need("("); e != nil {
 		return e
 	}
+	c.emit(loc, Op{Code: OpEnterScope})
+	c.scopeDepth++
 	if !c.p.is(";") {
 		if c.p.eat("var") || c.p.eat("const") {
 			for {
@@ -2885,12 +2887,15 @@ func (c *compiler) forStatement(loc core.SourceLocation) error {
 		}
 	}
 	c.emit(loc, Op{Code: OpJump, Target: top})
+	// Both a false condition and break leave the loop through this cleanup.
 	end := len(c.program.Code)
 	c.patch(condJump, end)
 	for _, q := range c.controls[len(c.controls)-1].breaks {
 		c.patch(q, end)
 	}
 	c.controls = c.controls[:len(c.controls)-1]
+	c.scopeDepth--
+	c.emit(loc, Op{Code: OpLeaveScope})
 	return nil
 }
 
