@@ -126,12 +126,14 @@ func (s *Services) hitLayerForInput(vm *tjs.VM, l *Layer, x, y, parentX, parentY
 			return hit, err
 		}
 	}
-	localX, localY := x-(parentX+l.Bounds.X), y-(parentY+l.Bounds.Y)
-	sx, sy := localX-l.ImageLeft, localY-l.ImageTop
+	sx, sy, ok := layerHitCoordinates(l, x, y, absoluteX, absoluteY)
+	if !ok {
+		return nil, nil
+	}
 	if err := s.materializeLayerHitPixels(l, sx, sy); err != nil {
 		return nil, err
 	}
-	if !layerHitAt(l, x, y, absoluteX, absoluteY) {
+	if !layerHitPixel(l, sx, sy) {
 		return nil, nil
 	}
 

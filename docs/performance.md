@@ -73,6 +73,22 @@ time, frame capture time, presentation preparation time, and the Go
 swap-chain boundary through the current public API, so these logs do not claim
 hardware refresh timing or end-to-end displayed-frame latency.
 
+- `capture_avg` is the capture part of `tick_avg`; `upload_avg` covers host
+  presentation preparation, including GPU composition and post-processing.
+- On GPU, `changed_frames` counts compositions and `gpu_reuses` counts cached
+  frames per reporting interval. `gpu_target_copies` counts full front-to-back
+  copies for partial shader passes, including transition endpoints. These are
+  commands submitted by Go. `content_changed_pixels_pct` is `unavailable` on
+  GPU; the CPU renderer computes it during pixel comparison.
+- `writepixels_requests`, `writepixels_bytes_total` and `writepixels_avg` are
+  cumulative across the game, covering CPU presentation and GPU compositor
+  uploads (including dirty rectangles, video, motion and transition rules).
+  `subimage_requests` counts upload-region views. These counters measure the
+  arguments to Ebitengine, not driver transfers or GPU execution time.
+
+See the [performance roadmap](performance-roadmap.md) for outstanding device
+measurements, hardware video decoding and incremental composition.
+
 Interactive runtime time follows elapsed wall-clock time, capped per host
 update to keep a long stall from requesting an unbounded audio block.
 Headless replay keeps its explicit deterministic step. `ActualFPS` and

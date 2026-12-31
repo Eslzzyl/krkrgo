@@ -65,6 +65,36 @@ func TestDecodePacketRetriesWhenSendReturnsAgain(t *testing.T) {
 	runtime.KeepAlive(sample)
 }
 
+func TestDecodeUntilReplaysLastFrameWithSharedBacking(t *testing.T) {
+	shared := make([]byte, 16)
+	decoder := &Decoder{}
+	decoder.last = &Frame{Index: 3, Width: 2, Height: 2, PTSMS: 0, RGBA: shared}
+	decoder.pending = []Frame{{Index: 4, Width: 2, Height: 2, PTSMS: 500, RGBA: make([]byte, 16)}}
+
+	frame, _, err := decoder.DecodeUntil(100)
+	if err != nil {
+		t.Fatalf("decode until = %v", err)
+	}
+	if frame == nil || frame.PTSMS != 0 || &frame.RGBA[0] != &shared[0] {
+		t.Fatalf("replayed frame = %+v, want the last frame sharing its RGBA backing", frame)
+	}
+}
+
+func TestDecodeUntilReturnsNoFrameAtEndOfStream(t *testing.T) {
+	decoder := &Decoder{}
+	decoder.last = &Frame{Index: 7, Width: 1, Height: 1, PTSMS: 400, RGBA: []byte{9, 0, 0, 255}}
+	decoder.eof = true
+	decoder.audioOut = []AudioBlock{{StartMS: 10, SampleRate: 48000, Channels: 1, Samples: []float32{0.5}}}
+
+	frame, audio, err := decoder.DecodeUntil(1000)
+	if err != nil || frame != nil {
+		t.Fatalf("decode until = (%+v, %v), want no frame and no error", frame, err)
+	}
+	if len(audio) != 1 || audio[0].StartMS != 10 {
+		t.Fatalf("audio = %+v, want the pending block drained at EOF", audio)
+	}
+}
+
 func TestDecodeUntilReportsDemuxError(t *testing.T) {
 	decoder := &Decoder{
 		api: &api{avReadFrame: func(uintptr, uintptr) int32 {

@@ -591,3 +591,128 @@ child = new TestBaseLayer(window, root, 1, 1);
 		t.Fatalf("root fill pixel = %v, want black", got)
 	}
 }
+func TestGetLayerAtOffLayerProbePreservesDeferredMotion(t *testing.T) {
+	session := NewSession(DefaultServices(), 50_000)
+	defer session.Close()
+	if _, err := session.executeSource("<layer-off-layer-motion-test>", `
+window = new Window();
+root = new Layer(window);
+root.setSize(40, 40);
+root.eventTransparent = true;
+image = new Layer(window, root);
+image.setPos(10, 10);
+image.setSize(2, 1);
+image.setImageSize(2, 1);
+image.setClip(0, 0, 1, 1);
+image.visible = true;
+`, false); err != nil {
+		t.Fatal(err)
+	}
+	windowValue, err := session.Evaluate("window")
+	if err != nil {
+		t.Fatal(err)
+	}
+	imageValue, err := session.Evaluate("image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	imageLayer := session.Services.Layer(tjs.ObjectID(imageValue.ObjectRef().Object))
+	if imageLayer == nil {
+		t.Fatal("image layer state missing")
+	}
+	motion := &RenderMotion{Width: 2, Height: 1, Draws: []RenderMotionDraw{{
+		Width: 2, Height: 1, A: 1, D: 1, Opacity: 255,
+		RGBA: []byte{0x11, 0x22, 0x33, 255, 0x44, 0x55, 0x66, 255},
+	}}}
+	if err := imageLayer.setDeferredMotion(2, 1, motion); err != nil {
+		t.Fatal(err)
+	}
+	// A probe inside the root but outside the image must keep the deferred
+	// motion instead of rasterizing it just to be rejected.
+	if result, err := session.Evaluate("root.getLayerAt(5, 5) === null && root.getLayerAt(11, 10) === null"); err != nil {
+		t.Fatal(err)
+	} else if truth, err := result.Truth(); err != nil {
+		t.Fatal(err)
+	} else if !truth {
+		t.Fatal("getLayerAt(5,5) hit outside the image layer")
+	}
+	if imageLayer.gpuMotion == nil {
+		t.Fatal("off-layer getLayerAt materialized the deferred motion")
+	}
+	if err := session.Input(windowValue.ObjectRef().Object, PointerMove(5, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if imageLayer.gpuMotion == nil {
+		t.Fatal("off-layer pointer move materialized the deferred motion")
+	}
+	// Event transparency is a geometry-only rejection too.
+	imageLayer.EventTransparent = true
+	if result, err := session.Evaluate("root.getLayerAt(10, 10) === null"); err != nil {
+		t.Fatal(err)
+	} else if truth, err := result.Truth(); err != nil {
+		t.Fatal(err)
+	} else if !truth {
+		t.Fatal("event-transparent layer accepted a hit")
+	}
+	if imageLayer.gpuMotion == nil {
+		t.Fatal("event-transparent getLayerAt materialized the deferred motion")
+	}
+	// An in-image probe still consults the pixels and hits on opaque alpha.
+	imageLayer.EventTransparent = false
+	if result, err := session.Evaluate("root.getLayerAt(10, 10) === image"); err != nil {
+		t.Fatal(err)
+	} else if truth, err := result.Truth(); err != nil {
+		t.Fatal(err)
+	} else if !truth {
+		t.Fatal("in-image getLayerAt missed the deferred motion layer")
+	}
+	if imageLayer.gpuMotion != nil || len(imageLayer.RGBA) != 8 || imageLayer.RGBA[3] != 255 {
+		t.Fatalf("in-image hit state = motion:%p rgba:%v", imageLayer.gpuMotion, imageLayer.RGBA)
+	}
+}
+
+func TestGetLayerAtHitsChildExtendingOutsideParent(t *testing.T) {
+	session := NewSession(DefaultServices(), 20_000)
+	defer session.Close()
+	if _, err := session.executeSource("<layer-child-outside-parent-test>", `
+window = new Window();
+root = new Layer(window);
+root.setSize(40, 40);
+root.eventTransparent = true;
+parent = new Layer(window, root);
+parent.setSize(4, 4);
+parent.visible = true;
+child = new Layer(window, parent);
+child.setPos(5, 5);
+child.setSize(3, 3);
+child.setImageSize(3, 3);
+child.visible = true;
+child.fillRect(0, 0, 3, 3, 0xff00ff00);
+`, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, point := range []string{"(5, 5)", "(6, 7)", "(7, 7)"} {
+		result, err := session.Evaluate("root.getLayerAt" + point + " === child")
+		if err != nil {
+			t.Fatal(err)
+		}
+		truth, err := result.Truth()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !truth {
+			t.Fatalf("getLayerAt%s missed the child extending outside its parent", point)
+		}
+	}
+	result, err := session.Evaluate("root.getLayerAt(4, 4) === null && root.getLayerAt(8, 8) === null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	truth, err := result.Truth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !truth {
+		t.Fatal("getLayerAt hit outside the child extent")
+	}
+}

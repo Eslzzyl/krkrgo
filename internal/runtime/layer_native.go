@@ -846,11 +846,7 @@ func (s *Services) invalidateLayer(vm *tjs.VM, id tjs.ObjectID) error {
 	s.releaseLayerDefaultFontLocked(id)
 	if movie := s.LayerMovies[id]; movie != nil {
 		delete(s.LayerMovies, id)
-		if s.AudioMixer != nil {
-			s.audioMu.Lock()
-			s.AudioMixer.RemoveVideo(movie)
-			s.audioMu.Unlock()
-		}
+		s.removeVideoFromMixer(movie)
 		movie.Close()
 	}
 	removedChildren, hadChildren := s.LayerChildren[id]

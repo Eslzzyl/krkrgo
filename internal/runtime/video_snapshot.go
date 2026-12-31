@@ -1,6 +1,10 @@
 package runtime
 
-import "github.com/eslzzyl/krkrgo/internal/media/ffmpeg"
+import (
+	"slices"
+
+	"github.com/eslzzyl/krkrgo/internal/media/ffmpeg"
+)
 
 type videoTickSnapshot struct {
 	video      *VideoOverlay
@@ -50,11 +54,12 @@ func snapshotVideo(video *VideoOverlay) videoTickSnapshot {
 	state.visible = video.visible
 	state.mode = video.mode
 	state.events = append([]VideoEvent(nil), video.events...)
-	state.frames = cloneVideoFrames(video.frameQueue)
-	state.audio = cloneVideoAudio(video.audioQueue)
+	// Queues and frame metadata change during a tick. Their RGBA and PCM
+	// payloads are immutable after decode or admission via QueueFrame/QueueAudio.
+	state.frames = slices.Clone(video.frameQueue)
+	state.audio = slices.Clone(video.audioQueue)
 	if video.current != nil {
 		current := *video.current
-		current.RGBA = append([]byte(nil), current.RGBA...)
 		state.current = &current
 	}
 	return state
@@ -77,13 +82,13 @@ func restoreVideoSnapshot(state videoTickSnapshot) {
 	video.clockMS = state.clockMS
 	video.clockSet = state.clockSet
 	video.current = nil
+	video.framePublished = false
 	if state.current != nil {
 		current := *state.current
-		current.RGBA = append([]byte(nil), state.current.RGBA...)
 		video.current = &current
 	}
-	video.frameQueue = cloneVideoFrames(state.frames)
-	video.audioQueue = cloneVideoAudio(state.audio)
+	video.frameQueue = slices.Clone(state.frames)
+	video.audioQueue = slices.Clone(state.audio)
 	video.events = append(video.events[:0], state.events...)
 	video.segment = state.segment
 	video.period = state.period
@@ -98,24 +103,6 @@ func restoreVideoSnapshot(state videoTickSnapshot) {
 	if video.ffmpeg != nil {
 		_ = video.ffmpeg.Seek(uint64(maxFloat64(state.positionMS, 0)))
 	}
-}
-
-func cloneVideoFrames(frames []VideoFrame) []VideoFrame {
-	out := make([]VideoFrame, len(frames))
-	for i, frame := range frames {
-		out[i] = frame
-		out[i].RGBA = append([]byte(nil), frame.RGBA...)
-	}
-	return out
-}
-
-func cloneVideoAudio(blocks []VideoAudioBlock) []VideoAudioBlock {
-	out := make([]VideoAudioBlock, len(blocks))
-	for i, block := range blocks {
-		out[i] = block
-		out[i].Samples = append([]float32(nil), block.Samples...)
-	}
-	return out
 }
 
 func maxFloat64(value, minimum float64) float64 {

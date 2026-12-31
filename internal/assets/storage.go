@@ -253,14 +253,7 @@ func (s *Storage) Mount(path string, limits core.Limits) error {
 			}
 			return err
 		}
-		s.filterMu.Lock()
-		a.SetExtractionFilter(s.extractionFilter)
-		index := len(s.Archives)
-		for name := range a.Entries {
-			s.Catalog[name] = index
-		}
-		s.Archives = append(s.Archives, a)
-		s.filterMu.Unlock()
+		s.mountArchive(a)
 		return nil
 	}
 	canonical, err := filepath.Abs(path)
@@ -287,6 +280,11 @@ func (s *Storage) Mount(path string, limits core.Limits) error {
 	if os.Getenv("KRKRGO_STARTUP_TIMING") == "1" {
 		log.Printf("krkrgo-startup phase=archive-index path=%q elapsed=%s entries=%d", canonical, time.Since(archiveStarted), len(a.Entries))
 	}
+	s.mountArchive(a)
+	return nil
+}
+
+func (s *Storage) mountArchive(a *Archive) {
 	s.filterMu.Lock()
 	a.SetExtractionFilter(s.extractionFilter)
 	index := len(s.Archives)
@@ -295,8 +293,14 @@ func (s *Storage) Mount(path string, limits core.Limits) error {
 	}
 	s.Archives = append(s.Archives, a)
 	s.filterMu.Unlock()
+	s.clearResolutionCaches()
+}
+
+// A new archive or auto-path can redirect a graphic name, including its
+// sidecars. Decoded images keyed by content and XP3 segments stay valid.
+func (s *Storage) clearResolutionCaches() {
 	s.clearDirectoryIndexes()
-	return nil
+	s.graphicCache.clear()
 }
 
 func (s *Storage) AddSearchPath(path string) error {
@@ -317,7 +321,7 @@ func (s *Storage) AddSearchPath(path string) error {
 		}
 	}
 	s.searchPaths = append(s.searchPaths, n)
-	s.clearDirectoryIndexes()
+	s.clearResolutionCaches()
 	return nil
 }
 
@@ -335,10 +339,10 @@ func (s *Storage) RemoveSearchPath(path string) error {
 	for i := len(s.searchPaths) - 1; i >= 0; i-- {
 		if s.searchPaths[i] == n {
 			s.searchPaths = append(s.searchPaths[:i], s.searchPaths[i+1:]...)
+			s.clearResolutionCaches()
 			break
 		}
 	}
-	s.clearDirectoryIndexes()
 	return nil
 }
 
@@ -374,9 +378,8 @@ func (s *Storage) ClearCache() {
 		}
 	}
 	s.imageCache.clear()
-	s.graphicCache.clear()
 	s.ClearPSDMediaCache()
-	s.clearDirectoryIndexes()
+	s.clearResolutionCaches()
 }
 
 // FullPath returns a normalized file-media storage name. Relative names are
@@ -943,9 +946,9 @@ func (s *Storage) ReadNoSearch(name string) ([]byte, error) {
 	return s.readLoosePath(path)
 }
 
-// ReadFirstExisting returns the first readable candidate in names. For a
-// project-backed storage without search paths, loose candidates are resolved
-// from one cached directory index before archive fallback.
+// ReadFirstExisting returns the first readable candidate in names. Local
+// storage with search paths resolves loose candidates through cached directory
+// indexes; URI-backed storage keeps the ordinary backend-aware Read ordering.
 func (s *Storage) ReadFirstExisting(names []string) (string, []byte, error) {
 	if s == nil {
 		return "", nil, fmt.Errorf("nil storage")
@@ -953,7 +956,7 @@ func (s *Storage) ReadFirstExisting(names []string) (string, []byte, error) {
 	if len(names) == 0 {
 		return "", nil, ErrNotFound
 	}
-	if len(s.searchPaths) > 0 {
+	if s.backend == nil && len(s.searchPaths) > 0 {
 		if name, data, found, fallback, err := s.readFirstLooseExistingWithSearchPaths(names); err != nil {
 			return "", nil, err
 		} else if found {
@@ -1027,9 +1030,15 @@ func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string) (string,
 		searchPath := s.searchPaths[index]
 		root := searchRoot{name: searchPath, archiveIndex: -1}
 		if separator := strings.IndexByte(searchPath, '>'); separator >= 0 {
+			archive, ok := s.archiveIndex(searchPath[:separator])
+			if !ok {
+				// A search root inside an archive that is not mounted names no
+				// resources; skipping it must not fall through to archive 0.
+				continue
+			}
 			root.archive = true
 			root.memberPrefix = searchPath[separator+1:]
-			root.archiveIndex, _ = s.archiveIndex(searchPath[:separator])
+			root.archiveIndex = archive
 		}
 		roots = append(roots, root)
 	}
@@ -1039,9 +1048,6 @@ func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string) (string,
 	for _, candidate := range candidates {
 		for _, root := range roots {
 			if root.archive {
-				if root.archiveIndex < 0 {
-					continue
-				}
 				member := root.memberPrefix
 				if member != "" {
 					member += "/"
@@ -1146,84 +1152,6 @@ func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string) (string,
 		}
 	}
 	return "", nil, false, fallback, nil
-}
-
-func (s *Storage) readFirstLooseExisting(names []string) (string, []byte, bool, error) {
-	directories := make(map[string]string, 1)
-	directoryResolved := make(map[string]bool, 1)
-	entries := make(map[string]map[string]directoryEntry, 1)
-	for _, name := range names {
-		normalized, err := s.normalize(name, false)
-		if err != nil || strings.ContainsRune(normalized, '>') ||
-			filepath.IsAbs(filepath.FromSlash(normalized)) {
-			continue
-		}
-		directoryName := path.Dir(normalized)
-		if directoryName == "." {
-			directoryName = ""
-		}
-		if !directoryResolved[directoryName] {
-			directoryResolved[directoryName] = true
-			directory, resolveErr := s.resolveDirectory(directoryName)
-			if resolveErr != nil {
-				if errors.Is(resolveErr, ErrNotFound) || os.IsNotExist(resolveErr) {
-					continue
-				}
-				return "", nil, false, resolveErr
-			}
-			directories[directoryName] = directory
-		}
-		directory := directories[directoryName]
-		if directory == "" {
-			continue
-		}
-		index, ok := entries[directory]
-		if !ok {
-			info, statErr := os.Stat(directory)
-			if statErr != nil {
-				if os.IsNotExist(statErr) {
-					continue
-				}
-				return "", nil, false, statErr
-			}
-			index, err = s.directoryEntries(directory, info)
-			if err != nil {
-				return "", nil, false, err
-			}
-			entries[directory] = index
-		}
-		entry, ok := index[asciiLower(path.Base(normalized))]
-		if !ok {
-			continue
-		}
-		if entry.collision {
-			return "", nil, false, fmt.Errorf("ambiguous case-insensitive storage name: %s", name)
-		}
-		candidate := filepath.Join(directory, entry.name)
-		canonical, err := filepath.EvalSymlinks(candidate)
-		if err != nil {
-			return "", nil, false, err
-		}
-		if !within(s.Project, canonical) {
-			return "", nil, false, fmt.Errorf("storage symlink escapes game directory: %s", name)
-		}
-		info, err := os.Stat(canonical)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return "", nil, false, err
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
-		data, err := s.readLoosePath(canonical)
-		if err != nil {
-			return "", nil, false, err
-		}
-		return normalized, data, true, nil
-	}
-	return "", nil, false, nil
 }
 
 func (s *Storage) readLoosePath(path string) ([]byte, error) {

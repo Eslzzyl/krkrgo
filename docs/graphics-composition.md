@@ -94,8 +94,9 @@ the render cache key but does not select the prepared-item mask.
 
 Interactive Ebitengine mode defaults to GPU. CPU composition remains available for
 explicit CPU renderer, GPU initialization failure, and all headless replay. The GPU
-composition uses two render targets (ping-pong): each layer operation copies the
-current destination to the other target. `LayerOpaque` uses a dedicated GPU copy:
+compositor uses two render targets (ping-pong). A shader pass covering the whole
+back target reads the front target directly. Partial passes copy front to back
+first to preserve the surrounding pixels. `LayerOpaque` uses a dedicated GPU copy:
 opacity 255 uses replace blending, while lower opacity uses source-over after the
 source texture has been made opaque. Normal `LayerAlpha` layers directly under a
 binder use Ebitengine source-over blending, preserving the CPU compositor's fade
@@ -144,9 +145,13 @@ size, so presentation does not introduce an additional resampling step.
 Interactive CPU presentation fingerprints runtime-owned layer revisions, while the
 public exact capture API retains its full visible-pixel fingerprint for callers that
 may mutate exported buffers directly.
-GPU render-plan capture reuses its node and child-index storage between ticks and
-computes each source buffer hash once per capture. Mutable RGBA, province, and
-transition buffers remain part of the render fingerprint.
+GPU render-plan capture reuses its node and child-index storage between ticks.
+A stable plan can reuse the last successfully composed target on its first repeat.
+Playing overlays keep a plan reusable while their visible IDs, geometry and
+immutable decoded frame buffers match. Per-layer Motion targets, private atlases,
+baked frame textures and transition endpoints are released after the first
+composition that no longer uses them. Shared Motion atlases have a separate
+retention policy.
 GPU `withchildren` crossfade and universal transitions carry two local subtree
 plans into the host compositor. The host renders each endpoint into retained
 off-screen textures and applies the transition shader over those textures, so

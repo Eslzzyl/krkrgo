@@ -461,6 +461,36 @@ func renderImageOpsHash(layer *Layer) uint64 {
 	return value
 }
 
+// Overlay nodes form a sorted suffix. Decoded RGBA buffers are immutable and
+// remain referenced by the plan, so a repeated frame needs no pixel scan.
+func (s *Services) videoOverlaysMatch(nodes []RenderNode) bool {
+	start := len(nodes)
+	for start > 0 && nodes[start-1].VideoOverlay {
+		start--
+	}
+	overlays := nodes[start:]
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	visible := 0
+	for id, video := range s.Videos {
+		frame, bounds, ok := video.renderOverlaySnapshot()
+		if !ok {
+			continue
+		}
+		visible++
+		i := sort.Search(len(overlays), func(i int) bool { return overlays[i].ID >= LayerID(id) })
+		if i == len(overlays) {
+			return false
+		}
+		n := &overlays[i]
+		if n.ID != LayerID(id) || n.Bounds != bounds || n.ImageWidth != frame.Width || n.ImageHeight != frame.Height ||
+			!imagePixelsAlias(n.RGBA, frame.RGBA) {
+			return false
+		}
+	}
+	return visible == len(overlays)
+}
+
 // CaptureRenderPlan returns a borrowed, backend-neutral view of the current tree.
 func (s *Services) CaptureRenderPlan() (RenderPlan, error) {
 	return s.captureRenderPlanInto(nil)
@@ -475,15 +505,12 @@ func (s *Services) captureRenderPlanInto(dst *RenderPlan) (RenderPlan, error) {
 	if dst != nil {
 		previousHash = dst.StateHash
 		previousHashValid = dst.StateHashValid
-		p = *dst
-		p.Nodes = p.Nodes[:0]
-		p.ChildIndices = p.ChildIndices[:0]
-		p.StateHash = 0
-		p.StateHashValid = false
-		p.StateHashStable = false
+		p.Nodes = dst.Nodes[:0]
+		p.ChildIndices = dst.ChildIndices[:0]
 	}
 	if s.Compositor == nil && s.Root == nil {
 		if dst != nil {
+			clear(dst.Nodes)
 			*dst = p
 		}
 		return p, nil
@@ -594,6 +621,10 @@ func (s *Services) captureRenderPlanInto(dst *RenderPlan) (RenderPlan, error) {
 		write(uint64(node.ImageHash))
 		write(uint64(node.ImageOpsHash))
 		write(boolUint64(node.VideoOverlay))
+		if node.VideoOverlay {
+			write(uint64(node.ImageWidth))
+			write(uint64(node.ImageHeight))
+		}
 		write(uint64(node.ChildStart))
 		write(uint64(node.ChildCount))
 		if node.Transition != nil {
@@ -608,6 +639,7 @@ func (s *Services) captureRenderPlanInto(dst *RenderPlan) (RenderPlan, error) {
 			write(node.Transition.RuleHash)
 		}
 	}
+	hasTransitionSubtrees := false
 	var walk func(*Layer, int32, int32, LayerType, bool) (int, error)
 	walk = func(l *Layer, px, py int32, target LayerType, ancestorsVisible bool) (int, error) {
 		if l == nil {
@@ -747,6 +779,7 @@ func (s *Services) captureRenderPlanInto(dst *RenderPlan) (RenderPlan, error) {
 				sourceHash = hashBytes(sourceRGBA)
 				ruleHash = hashBytes(l.transitionRule)
 			}
+			hasTransitionSubtrees = hasTransitionSubtrees || l.transitionChildren
 			n.Transition = &RenderTransition{
 				Method:                method,
 				DestinationRGBA:       destinationRGBA,
@@ -835,16 +868,16 @@ func (s *Services) captureRenderPlanInto(dst *RenderPlan) (RenderPlan, error) {
 				continue
 			}
 			node := RenderNode{
-				ID:          LayerID(id),
-				Bounds:      bounds,
-				Opacity:     255,
-				Visible:     true,
-				Type:        LayerAlpha,
+				ID:           LayerID(id),
+				Bounds:       bounds,
+				Opacity:      255,
+				Visible:      true,
+				Type:         LayerAlpha,
 				VideoOverlay: true,
-				ImageWidth:  frame.Width,
-				ImageHeight: frame.Height,
-				RGBA:        frame.RGBA,
-				ImageHash:   hashBytes(frame.RGBA),
+				ImageWidth:   frame.Width,
+				ImageHeight:  frame.Height,
+				RGBA:         frame.RGBA,
+				ImageHash:    hashBytes(frame.RGBA),
 			}
 			node.ImageBaseHash = node.ImageHash
 			nodeIndex := len(p.Nodes)
@@ -861,11 +894,15 @@ func (s *Services) captureRenderPlanInto(dst *RenderPlan) (RenderPlan, error) {
 	}
 	p.StateHash = state.Sum64()
 	p.StateHashValid = true
-	if s.gpuCapture {
+	if s.gpuCapture && hasTransitionSubtrees {
 		attachGPUTransitionSubtrees(&p)
 	}
 	p.StateHashStable = previousHashValid && previousHash == p.StateHash
 	if dst != nil {
+		// Release borrowed image and motion data when the scene shrinks.
+		if len(p.Nodes) < len(dst.Nodes) {
+			clear(dst.Nodes[len(p.Nodes):])
+		}
 		*dst = p
 	}
 	return p, nil

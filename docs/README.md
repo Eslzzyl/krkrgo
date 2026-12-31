@@ -15,6 +15,7 @@ Each domain guide links the relevant Go source and records current implementatio
 - [Host, Ebitengine, platforms, and dependencies](host-platform.md)
 - [Verification and cross-cutting gaps](verification-and-gaps.md)
 - [Headless performance baseline](performance-headless.md): reproducible no-window measurements for TJS, CPU composition, assets, and replay.
+- [Engine performance and compatibility roadmap](performance-roadmap.md): remaining work, dependencies, five-platform media support, and acceptance tests.
 - [Launcher architecture](launcher.md), including the MyGo message catalogs used for localization.
 - [Remote asset streaming](remote-asset-streaming.md): LAN C/S delivery, media streaming, caching, and smooth-playback risks.
 

@@ -195,6 +195,63 @@ func TestTickForGPUPresentationReusesStaticPlanAndInvalidatesOnLayerChange(t *te
 		t.Fatalf("GPU plan cache did not invalidate after layer change: %+v", third.Nodes[1])
 	}
 }
+func TestGPUPlanTracksVisibleVideoFrames(t *testing.T) {
+	services := DefaultServices()
+	services.SetRoot(NewRootLayer(1, 4, 2))
+	session := NewSession(services, 10_000)
+	defer session.Close()
+	video := testVideo(t)
+	if err := video.SetFrame(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := video.Play(); err != nil {
+		t.Fatal(err)
+	}
+	services.Videos[7] = video
+	session.gpuCapture, services.gpuCapture = true, true
+	capture := func(stable bool, count int) RenderPlan {
+		t.Helper()
+		if _, err := session.captureFrameFor(true, false); err != nil {
+			t.Fatal(err)
+		}
+		plan := session.gpuPlan
+		if plan.StateHashStable != stable || len(plan.Nodes) != count+1 {
+			t.Fatalf("stable=%t nodes=%d, want stable=%t plus %d overlays", plan.StateHashStable, len(plan.Nodes), stable, count)
+		}
+		return plan
+	}
+	first := capture(false, 1).StateHash
+	if capture(true, 1).StateHash != first {
+		t.Fatal("same video frame changed the plan")
+	}
+	video.SetPosition(1, 0)
+	if got := capture(false, 1).Nodes[1].Bounds.X; got != 1 {
+		t.Fatalf("moved overlay at x=%d, want 1", got)
+	}
+	if err := video.SetFrame(1); err != nil {
+		t.Fatal(err)
+	}
+	if got := capture(false, 1).Nodes[1].RGBA[0]; got != 1 {
+		t.Fatalf("stale overlay pixel %d", got)
+	}
+	services.Videos[3] = video
+	if got := capture(false, 2).Nodes[1].ID; got != 3 {
+		t.Fatalf("overlay order starts at %d, want 3", got)
+	}
+	capture(true, 2)
+	delete(services.Videos, 7)
+	capture(false, 1)
+	video.SetVisible(false)
+	capture(false, 0)
+	capture(true, 0)
+	video.SetVisible(true)
+	capture(false, 1)
+	if err := video.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	capture(false, 0)
+}
+
 func TestGPUPlanImageRevisionTracksLayerMutation(t *testing.T) {
 	root := NewRootLayer(1, 2, 1)
 	if err := root.SetRGBA(2, 1, []byte{1, 2, 3, 255, 4, 5, 6, 255}); err != nil {

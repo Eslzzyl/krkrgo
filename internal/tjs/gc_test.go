@@ -334,3 +334,109 @@ func TestVMReleaseDropsDispatchRegistry(t *testing.T) {
 		t.Fatal("VM release retained the object table")
 	}
 }
+
+func TestVMMarkObjectWalksAllMembersRegardlessOfKeyOrder(t *testing.T) {
+	vm := NewVM()
+	holder, err := vm.NewDictionary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	children := make([]ObjectID, 0, 64)
+	for i := 0; i < 32; i++ {
+		child, err := vm.NewDictionary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := string(rune('a'+i%26)) + string(rune('a'+i/26)) + string(rune('0'+i%10))
+		if err := vm.setMemberString(holder.ObjectRef().Object, name, ObjectValueID(child.ObjectRef().Object)); err != nil {
+			t.Fatal(err)
+		}
+		grandchild, err := vm.NewDictionary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		children = append(children, child.ObjectRef().Object, grandchild.ObjectRef().Object)
+		if err := vm.setMemberString(child.ObjectRef().Object, "leaf", ObjectValueID(grandchild.ObjectRef().Object)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := vm.Root(ObjectValueID(holder.ObjectRef().Object)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vm.CollectGarbage(vmTestHost{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range children {
+		if _, ok := vm.Objects.Lookup(id); !ok {
+			t.Fatalf("reachable member value %d was not marked from unsorted walk", id)
+		}
+	}
+}
+
+func TestVMMarkObjectSkipsDeletedAndInvalidatedMembers(t *testing.T) {
+	vm := NewVM()
+	holder, err := vm.NewDictionary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := vm.NewDictionary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	holderObj, ok := vm.Objects.Lookup(holder.ObjectRef().Object)
+	if !ok {
+		t.Fatal("holder object missing from table")
+	}
+	kept, err := vm.NewDictionary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Root(ObjectValueID(holder.ObjectRef().Object)); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.setMemberString(holder.ObjectRef().Object, "gone", ObjectValueID(deleted.ObjectRef().Object)); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.setMemberString(holder.ObjectRef().Object, "kept", ObjectValueID(kept.ObjectRef().Object)); err != nil {
+		t.Fatal(err)
+	}
+	holderObj.DeleteString("gone")
+	if _, err := vm.CollectGarbage(vmTestHost{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := vm.Objects.Lookup(deleted.ObjectRef().Object); ok {
+		t.Fatal("value of a deleted member survived collection")
+	}
+	if _, ok := vm.Objects.Lookup(kept.ObjectRef().Object); !ok {
+		t.Fatal("value of a live member was collected")
+	}
+}
+
+func TestVMMarkObjectSkipsMembersOfInvalidatedObject(t *testing.T) {
+	vm := NewVM()
+	holder, err := vm.NewDictionary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaked, err := vm.NewDictionary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	holderObj, ok := vm.Objects.Lookup(holder.ObjectRef().Object)
+	if !ok {
+		t.Fatal("holder object missing from table")
+	}
+	if err := vm.Root(ObjectValueID(holder.ObjectRef().Object)); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.setMemberString(holder.ObjectRef().Object, "leaf", ObjectValueID(leaked.ObjectRef().Object)); err != nil {
+		t.Fatal(err)
+	}
+	holderObj.Invalidate()
+	if _, err := vm.CollectGarbage(vmTestHost{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := vm.Objects.Lookup(leaked.ObjectRef().Object); ok {
+		t.Fatal("member value of an invalidated object was marked")
+	}
+}

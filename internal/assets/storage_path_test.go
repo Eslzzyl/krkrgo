@@ -763,3 +763,44 @@ func closeArchivesOnCleanup(t *testing.T, storage *Storage) {
 		}
 	})
 }
+func TestReadFirstExistingSkipsSearchRootInMissingArchive(t *testing.T) {
+	project := t.TempDir()
+	storage, err := OpenStorage(project, core.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeArchivesOnCleanup(t, storage)
+	if err := storage.AddSearchPath("ghost.xp3>"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, "image.png"), []byte("loose"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	name, data, err := storage.ReadFirstExisting([]string{"image.png"})
+	if err != nil || name != "image.png" || string(data) != "loose" {
+		t.Fatalf("missing archive search root candidate = %q,%q,%v, want image.png,loose,nil", name, data, err)
+	}
+	if _, _, err := storage.ReadFirstExisting([]string{"missing.png"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing candidate = %v, want ErrNotFound", err)
+	}
+}
+
+func TestReadFirstExistingSkipsSearchRootInMissingArchiveWithMountedXP3(t *testing.T) {
+	project := t.TempDir()
+	if err := os.WriteFile(filepath.Join(project, "data.xp3"), xp3TestArchive("art/image.png", []byte("archive")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storage, err := OpenStorage(project, core.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeArchivesOnCleanup(t, storage)
+	if err := storage.AddSearchPath("ghost.xp3>art/"); err != nil {
+		t.Fatal(err)
+	}
+	// ghost.xp3 is not mounted, so the search root must be skipped; the
+	// archive member stays reachable only through its own archive name.
+	if _, _, err := storage.ReadFirstExisting([]string{"image.png"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing archive search root candidate = %v, want ErrNotFound", err)
+	}
+}

@@ -16,11 +16,7 @@ func (s *Services) clearLayerMovie(id tjs.ObjectID) {
 		return
 	}
 	delete(s.LayerMovies, id)
-	if s.AudioMixer != nil {
-		s.audioMu.Lock()
-		s.AudioMixer.RemoveVideo(movie)
-		s.audioMu.Unlock()
-	}
+	s.removeVideoFromMixer(movie)
 	movie.Close()
 }
 
@@ -70,11 +66,7 @@ func (s *Services) layerExMovieNative(vm *tjs.VM, id tjs.ObjectID, layer *Layer,
 		}
 		movie.SetClock(s.TimeMS)
 		s.LayerMovies[id] = movie
-		if s.AudioMixer != nil {
-			s.audioMu.Lock()
-			s.AudioMixer.AddVideo(movie)
-			s.audioMu.Unlock()
-		}
+		s.addVideoToMixer(movie)
 		return tjs.VoidValue, nil
 	case "startMovie":
 		if movie == nil {

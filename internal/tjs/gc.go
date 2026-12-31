@@ -45,9 +45,16 @@ func (v *VM) markObject(id ObjectID, seen map[ObjectID]struct{}, pending *[]Obje
 	if !ok {
 		return
 	}
-	for _, entry := range o.Entries() {
-		markValue(entry.Value, seen, pending)
+	// Tracing needs the same live values as Entries, without sorted UTF-16 keys.
+	o.mu.RLock()
+	if o.valid {
+		for _, m := range o.members {
+			if m.valid {
+				markValue(m.value, seen, pending)
+			}
+		}
 	}
+	o.mu.RUnlock()
 	if m := v.meta[id]; m != nil {
 		markObjectID(m.classObject, seen, pending)
 		markObjectID(m.nativeConstructor, seen, pending)

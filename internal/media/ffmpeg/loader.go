@@ -169,8 +169,9 @@ func searchPaths(explicit []string) []string {
 
 func loadComponent(component string, paths []string) (sharedLibrary, error) {
 	candidates := make([]string, 0, len(paths)*4)
+	names := libraryNames(component, runtime.GOOS)
 	for _, dir := range paths {
-		for _, name := range libraryNames(component) {
+		for _, name := range names {
 			candidate := name
 			if dir != "" {
 				candidate = filepath.Join(dir, name)
@@ -185,12 +186,12 @@ func loadComponent(component string, paths []string) (sharedLibrary, error) {
 	return sharedLibrary{}, &LoadError{Library: component, Candidates: candidates, Err: ErrUnavailable}
 }
 
-func libraryNames(component string) []string {
+func libraryNames(component, goos string) []string {
 	major := map[string]int{"avutil": avutilABIMajor, "avcodec": avcodecABIMajor, "avformat": avformatABIMajor, "swscale": swscaleABIMajor}[component]
-	switch runtime.GOOS {
-	case "darwin":
+	switch goos {
+	case "darwin", "ios":
 		names := []string{fmt.Sprintf("lib%s.%d.dylib", component, major), "lib" + component + ".dylib"}
-		if mobileIOS {
+		if goos == "ios" {
 			framework := "lib" + component + ".framework"
 			names = append([]string{filepath.Join(framework, "lib"+component)}, names...)
 		}

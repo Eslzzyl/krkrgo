@@ -64,6 +64,56 @@ func TestGPUCompositorComposeCreatesNativeTarget(t *testing.T) {
 	}
 }
 
+func TestGPUFrameReuseAndPartialUploads(t *testing.T) {
+	compositor, err := NewGPUCompositor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compositor.Deallocate()
+	game := &Game{gpu: compositor}
+	stats := &game.renderStats
+	stats.enabled = true
+	compositor.stats = stats
+	plan := runtime.RenderPlan{
+		Width: 2, Height: 2, StateHash: 1, StateHashValid: true,
+		Nodes: []runtime.RenderNode{{
+			ID: 1, Bounds: runtime.Rect{Width: 2, Height: 2}, Type: runtime.LayerAlpha,
+			Visible: true, Opacity: 255, ImageWidth: 2, ImageHeight: 2,
+			RGBA: make([]byte, 16), ImageHash: 1,
+		}},
+	}
+	compose := func() *ebiten.Image {
+		t.Helper()
+		img, err := game.composeGPUPlan(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return img
+	}
+	first := compose()
+	plan.StateHashStable = true
+	if compose() != first || stats.gpuReuses != 1 || stats.changedFrames != 1 || stats.gpuTargetCopies != 0 {
+		t.Fatalf("full-screen draw and immediate reuse: changes=%d reused=%d copies=%d", stats.changedFrames, stats.gpuReuses, stats.gpuTargetCopies)
+	}
+	plan.StateHash++
+	n := &plan.Nodes[0]
+	n.ImageHash++
+	n.RGBA[3] = 255
+	n.ImageDirty, n.ImageDirtyValid = runtime.Rect{Width: 1, Height: 1}, true
+	n.Clip, n.ClipSet = n.ImageDirty, true
+	compose()
+	if stats.changedFrames != 2 || stats.gpuTargetCopies != 1 || stats.writePixelsCalls != 2 || stats.writePixelsBytes != 20 || stats.subImageCalls != 1 {
+		t.Fatalf("partial draw: changes=%d copies=%d uploads=%d bytes=%d regions=%d", stats.changedFrames, stats.gpuTargetCopies, stats.writePixelsCalls, stats.writePixelsBytes, stats.subImageCalls)
+	}
+	plan.StateHashValid = false
+	compose()
+	plan.StateHashValid = true
+	compose()
+	if stats.changedFrames != 4 || stats.gpuReuses != 1 {
+		t.Fatal("reused a frame across an unhashable composition")
+	}
+}
+
 func TestGPUCompositorComposesGPUTransitionSubtrees(t *testing.T) {
 	compositor, err := NewGPUCompositor()
 	if err != nil {
@@ -106,6 +156,13 @@ func TestGPUCompositorComposesGPUTransitionSubtrees(t *testing.T) {
 	}
 	if got := compositor.Stats().TargetBytes; got < 6*4 {
 		t.Fatalf("transition target storage = %d, want endpoint targets", got)
+	}
+	plan.Nodes = nil
+	if _, err := compositor.Compose(plan); err != nil {
+		t.Fatal(err)
+	}
+	if got := compositor.Stats().TargetBytes; got != 2*4 {
+		t.Fatalf("after transition: target storage = %d, want just front and back", got)
 	}
 }
 
@@ -968,6 +1025,14 @@ func TestGPUCompositorStreamsBakedMotionDraws(t *testing.T) {
 	if compositor.motionStreams[9].image != image {
 		t.Fatal("baked motion draw reallocated the stream texture")
 	}
+	hidden := plan(0)
+	hidden.Nodes[0].Visible = false
+	if _, err := compositor.Compose(hidden); err != nil {
+		t.Fatal(err)
+	}
+	if len(compositor.motionStreams) != 0 || len(compositor.motionTargets) != 0 || len(compositor.motionAtlases) != 0 {
+		t.Fatal("hidden motion retained its stream, target or private atlas")
+	}
 }
 
 func TestGPUCompositorEvictsStaleMotionSources(t *testing.T) {
@@ -1006,6 +1071,12 @@ func TestGPUCompositorEvictsStaleMotionSources(t *testing.T) {
 	atlas := compositor.motionAtlases[11]
 	if len(atlas.entries) != 1 || atlas.entries["motion/a"] == nil {
 		t.Fatalf("atlas entries after eviction = %v, want only motion/a", len(atlas.entries))
+	}
+	if _, err := compositor.Compose(runtime.RenderPlan{Width: 1, Height: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := compositor.Stats().MotionAtlasBytes; got != 0 {
+		t.Fatalf("removed motion retained %d atlas bytes", got)
 	}
 }
 

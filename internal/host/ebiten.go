@@ -131,7 +131,10 @@ type renderStats struct {
 	firstWritePixels time.Duration
 	writePixelsTotal time.Duration
 	writePixelsCalls int
+	writePixelsBytes int64
 	subImageCalls    int
+	gpuReuses        int
+	gpuTargetCopies  int
 }
 
 func (s *renderStats) recordFirstUpdate(at time.Time) {
@@ -191,17 +194,18 @@ func (s *renderStats) firstDrawAfterUpdate() time.Duration {
 }
 
 func (s *renderStats) writePixels(target *ebiten.Image, pixels []byte) {
-	if !s.enabled {
+	if s == nil || !s.enabled {
 		target.WritePixels(pixels)
 		return
 	}
 	started := time.Now()
 	target.WritePixels(pixels)
 	s.recordWritePixels(time.Since(started))
+	s.writePixelsBytes += int64(len(pixels))
 }
 
 func (s *renderStats) subImage(target *ebiten.Image, bounds image.Rectangle) *ebiten.Image {
-	if !s.enabled {
+	if s == nil || !s.enabled {
 		return target.SubImage(bounds).(*ebiten.Image)
 	}
 	started := time.Now()
@@ -256,11 +260,11 @@ func (s *renderStats) recordDraw(serial uint64, draw time.Duration) {
 		}
 		return total / time.Duration(count)
 	}
-	changePercent := 0.0
+	changePercent := "unavailable"
 	if s.totalPixels != 0 {
-		changePercent = 100 * float64(s.changedPixels) / float64(s.totalPixels)
+		changePercent = fmt.Sprintf("%.2f", 100*float64(s.changedPixels)/float64(s.totalPixels))
 	}
-	log.Printf("window-render-stats interval=%s updates=%d update_fps=%.1f changed_frames=%d changed_frame_pct=%.1f content_changed_pixels_pct=%.2f frame_serial=%d draw_calls=%d draw_fps=%.1f draw_interval_avg=%s draw_interval_min=%s draw_interval_max=%s submitted_serial=%d new_frame_draws=%d repeated_frame_draws=%d update_avg=%s tick_avg=%s audio_avg=%s capture_avg=%s upload_avg=%s drawimage_avg=%s first_update_start=recorded first_draw_entry_after_update=%s first_surface_create=%s first_new_image=%s first_window_resize=%s first_pixel_buffer_alloc=%s first_upload_buffer_alloc=%s first_subimage_request=%s subimage_requests=%d first_writepixels=%s writepixels_requests=%d writepixels_avg=%s vsync_enabled=%t actual_fps=%.1f actual_tps=%.1f present_swap_serial=unavailable",
+	log.Printf("window-render-stats interval=%s updates=%d update_fps=%.1f changed_frames=%d changed_frame_pct=%.1f content_changed_pixels_pct=%s frame_serial=%d draw_calls=%d draw_fps=%.1f draw_interval_avg=%s draw_interval_min=%s draw_interval_max=%s submitted_serial=%d new_frame_draws=%d repeated_frame_draws=%d update_avg=%s tick_avg=%s audio_avg=%s capture_avg=%s upload_avg=%s drawimage_avg=%s first_update_start=recorded first_draw_entry_after_update=%s first_surface_create=%s first_new_image=%s first_window_resize=%s first_pixel_buffer_alloc=%s first_upload_buffer_alloc=%s first_subimage_request=%s subimage_requests=%d first_writepixels=%s writepixels_requests=%d writepixels_avg=%s writepixels_bytes_total=%d gpu_reuses=%d gpu_target_copies=%d vsync_enabled=%t actual_fps=%.1f actual_tps=%.1f present_swap_serial=unavailable",
 		elapsed.Round(time.Millisecond),
 		s.updates, float64(s.updates)/elapsed.Seconds(),
 		s.changedFrames, percentage(s.changedFrames, s.updates), changePercent, s.serial,
@@ -276,11 +280,13 @@ func (s *renderStats) recordDraw(serial uint64, draw time.Duration) {
 		s.firstDrawAfterUpdate(), s.firstSurface, s.firstNewImage, s.firstResize,
 		s.firstPixelsAlloc, s.firstUploadAlloc, s.firstSubImage, s.subImageCalls,
 		s.firstWritePixels, s.writePixelsCalls, avg(s.writePixelsTotal, s.writePixelsCalls),
+		s.writePixelsBytes, s.gpuReuses, s.gpuTargetCopies,
 		ebiten.IsVsyncEnabled(), ebiten.ActualFPS(), ebiten.ActualTPS())
 	s.started = now
 	s.updates, s.changedFrames, s.draws, s.newFrameDraws, s.repeatedDraws = 0, 0, 0, 0, 0
 	s.update, s.tick, s.audio, s.capture, s.upload, s.draw = 0, 0, 0, 0, 0, 0
 	s.changedPixels, s.totalPixels = 0, 0
+	s.gpuReuses, s.gpuTargetCopies = 0, 0
 	s.drawInterval, s.drawIntervals, s.minDrawInterval, s.maxDrawInterval = 0, 0, 0, 0
 }
 
@@ -547,6 +553,9 @@ func (g *Game) Update() error {
 			g.upscalerRequested = UpscalerOff
 			g.setOutputScale(1)
 		} else {
+			if statsEnabled {
+				g.gpu.stats = &g.renderStats
+			}
 			log.Printf("krkrgo: GPU renderer active")
 		}
 	}
@@ -570,7 +579,6 @@ func (g *Game) Update() error {
 		audioDeltaMS = g.limitAudioDeltaMilliseconds(audioDeltaMS)
 	}
 	var tickTime time.Duration
-	var captureTime time.Duration
 	var frame runtime.FrameSnapshot
 	var plan runtime.RenderPlan
 	var totalPixels int
@@ -590,7 +598,6 @@ func (g *Game) Update() error {
 				plan, err = g.session.TickForGPUPresentation(nextTimeMS)
 			}
 		}
-		totalPixels = int(plan.Width) * int(plan.Height)
 	} else {
 		if timingEnabled {
 			stageStarted := time.Now()
@@ -660,7 +667,7 @@ func (g *Game) Update() error {
 	g.timeMS = nextTimeMS
 	if timingEnabled {
 		g.frameSerial++
-		g.renderStats.recordUpdate(g.frameSerial, logicalMS, g.presentationChanges, totalPixels, updateStarted, time.Since(updateStarted), tickTime, audioTime, captureTime, presentationTime)
+		g.renderStats.recordUpdate(g.frameSerial, logicalMS, g.presentationChanges, totalPixels, updateStarted, time.Since(updateStarted), tickTime, audioTime, g.session.LastCaptureDuration(), presentationTime)
 	}
 	return nil
 }
@@ -689,14 +696,7 @@ func (g *Game) wallClockDeltaMilliseconds(now time.Time) uint64 {
 }
 
 func (g *Game) composeGPUPlan(plan runtime.RenderPlan) (*ebiten.Image, error) {
-	var base *ebiten.Image
-	var err error
-	if plan.StateHashStable && plan.StateHashValid {
-		base, err = g.gpu.composeStable(plan)
-	} else {
-		g.gpu.invalidateStateCache()
-		base, err = g.gpu.Compose(plan)
-	}
+	base, err := g.gpu.composeStable(plan)
 	if err != nil {
 		return nil, err
 	}
@@ -792,7 +792,6 @@ func (g *Game) updateGPUPresentation(plan runtime.RenderPlan) error {
 			g.resizeWindow(logicalWidth, logicalHeight)
 		}
 	}
-	g.presentationChanges = 1
 	return nil
 }
 

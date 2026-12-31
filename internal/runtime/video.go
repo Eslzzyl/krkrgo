@@ -130,6 +130,7 @@ type VideoOverlay struct {
 	frameQueue     []VideoFrame
 	audioQueue     []VideoAudioBlock
 	current        *VideoFrame
+	framePublished bool
 	clockMS        uint64
 	clockSet       bool
 	callback       func(VideoEvent)
@@ -498,6 +499,7 @@ func (v *VideoOverlay) installSource(name string, meta VideoSource, movie *asset
 	v.frameQueue = nil
 	v.audioQueue = nil
 	v.current = initial
+	v.framePublished = false
 	v.sidecarSkipped = false
 	v.bounds.Width = int32(meta.Width)
 	v.bounds.Height = int32(meta.Height)
@@ -559,6 +561,7 @@ func (v *VideoOverlay) Close() {
 	}
 	v.amv = nil
 	v.current = nil
+	v.framePublished = false
 	v.frameQueue = nil
 	v.audioQueue = nil
 	v.positionMS = 0
@@ -771,6 +774,8 @@ func (v *VideoOverlay) SetLayerWithAlpha(index int, layer *Layer, alpha bool) er
 	}
 	v.layers[index] = layer
 	v.layerAlpha[index] = alpha
+	// Rebinding a layer must publish even a held frame.
+	v.framePublished = false
 	return v.presentLocked()
 }
 
@@ -842,6 +847,7 @@ func (v *VideoOverlay) AudioBlocks() []VideoAudioBlock {
 	}
 	return out
 }
+
 // compositeOverlay draws the native overlay/mixer presentation surface into a
 // captured frame. Layer mode is already rendered by its assigned target layers.
 func (v *VideoOverlay) compositeOverlay(dst []byte, dstWidth, dstHeight int32) {
@@ -877,10 +883,10 @@ func (v *VideoOverlay) compositeOverlay(dst []byte, dstWidth, dstHeight int32) {
 		return
 	}
 	for y := top; y < bottom; y++ {
-		sourceY := int((y-int64(v.bounds.Y))*int64(v.current.Height) / int64(v.bounds.Height))
+		sourceY := int((y - int64(v.bounds.Y)) * int64(v.current.Height) / int64(v.bounds.Height))
 		sourceRow := sourceY * int(v.current.Width) * 4
 		for x := left; x < right; x++ {
-			sourceX := int((x-int64(v.bounds.X))*int64(v.current.Width) / int64(v.bounds.Width))
+			sourceX := int((x - int64(v.bounds.X)) * int64(v.current.Width) / int64(v.bounds.Width))
 			source := sourceRow + sourceX*4
 			target := (int(y)*int(dstWidth) + int(x)) * 4
 			alpha := uint32(v.current.RGBA[source+3])
@@ -924,6 +930,7 @@ func (v *VideoOverlay) presentLocked() error {
 	idx := v.frameAtLocked()
 	shouldPresent := false
 	if v.ffmpeg != nil {
+		// A held frame may still deliver new audio.
 		frame, audio, err := v.ffmpeg.DecodeUntil(uint64(v.positionMS))
 		if err != nil {
 			return videoErr(v.source.Name, err)
@@ -932,10 +939,16 @@ func (v *VideoOverlay) presentLocked() error {
 			return videoErr(v.source.Name, err)
 		}
 		if frame != nil {
-			frame.Index = idx
-			v.current = &VideoFrame{Index: frame.Index, Width: frame.Width, Height: frame.Height, PTSMS: frame.PTSMS, RGBA: frame.RGBA}
+			if v.current != nil && v.current.Width == frame.Width && v.current.Height == frame.Height &&
+				imagePixelsAlias(v.current.RGBA, frame.RGBA) {
+				v.current.Index = idx
+				v.current.PTSMS = frame.PTSMS
+			} else {
+				v.current = &VideoFrame{Index: idx, Width: frame.Width, Height: frame.Height, PTSMS: frame.PTSMS, RGBA: frame.RGBA}
+				v.framePublished = false
+			}
 		}
-		shouldPresent = v.current != nil
+		shouldPresent = !v.framePublished
 	} else if v.amv != nil {
 		if v.current == nil || v.current.Index != idx {
 			image, err := v.amv.DecodePacket(int(idx))
@@ -985,6 +998,7 @@ func (v *VideoOverlay) presentLocked() error {
 			return err
 		}
 	}
+	v.framePublished = true
 	return nil
 }
 
@@ -1069,13 +1083,26 @@ func (s *Services) RegisterVideo(id tjs.ObjectID, video *VideoOverlay) error {
 	}
 	previous := s.Videos[id]
 	if previous != nil && previous != video {
-		s.AudioMixer.RemoveVideo(previous)
+		s.removeVideoFromMixer(previous)
 		previous.Close()
 	}
 	video.SetClock(s.TimeMS)
 	s.Videos[id] = video
-	s.AudioMixer.AddVideo(video)
+	s.addVideoToMixer(video)
 	return nil
+}
+
+// Keep decoder work and overlay callbacks outside the mixer lock.
+func (s *Services) addVideoToMixer(video *VideoOverlay) {
+	s.audioMu.Lock()
+	s.AudioMixer.AddVideo(video)
+	s.audioMu.Unlock()
+}
+
+func (s *Services) removeVideoFromMixer(video *VideoOverlay) {
+	s.audioMu.Lock()
+	s.AudioMixer.RemoveVideo(video)
+	s.audioMu.Unlock()
 }
 
 func (s *Services) Video(id tjs.ObjectID) *VideoOverlay {
@@ -1104,12 +1131,12 @@ func (s *Services) VideoNative(vm *tjs.VM, context tjs.Value, operation string, 
 		if v == nil {
 			v = NewVideoOverlay()
 			s.Videos[id] = v
-			s.AudioMixer.AddVideo(v)
+			s.addVideoToMixer(v)
 		}
 		return tjs.VoidValue, nil
 	}
 	if operation == "@invalidate" {
-		s.AudioMixer.RemoveVideo(v)
+		s.removeVideoFromMixer(v)
 		if v != nil {
 			v.Close()
 		}
@@ -1119,7 +1146,7 @@ func (s *Services) VideoNative(vm *tjs.VM, context tjs.Value, operation string, 
 	if v == nil {
 		v = NewVideoOverlay()
 		s.Videos[id] = v
-		s.AudioMixer.AddVideo(v)
+		s.addVideoToMixer(v)
 	}
 	defer func() {
 		if callErr != nil {

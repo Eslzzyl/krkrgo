@@ -529,7 +529,8 @@ func hitLayer(l *Layer, x, y, parentX, parentY int32) *Layer {
 			return hit
 		}
 	}
-	if !layerHitAt(l, x, y, ax, ay) {
+	sx, sy, ok := layerHitCoordinates(l, x, y, ax, ay)
+	if !ok || !layerHitPixel(l, sx, sy) {
 		return nil
 	}
 	return l
@@ -709,22 +710,21 @@ func deferredImageHitAlpha(l *Layer, x, y int32) (uint8, bool) {
 	return pixel[3], true
 }
 
-func layerHitAt(l *Layer, x, y, absoluteX, absoluteY int32) bool {
-	if l.EventTransparent {
-		return false
-	}
+// Reject misses before input dispatch materializes deferred GPU pixels.
+func layerHitCoordinates(l *Layer, x, y, absoluteX, absoluteY int32) (sx, sy int32, ok bool) {
 	bounds := Rect{X: absoluteX, Y: absoluteY, Width: l.Bounds.Width, Height: l.Bounds.Height}
-	if !bounds.Contains(x, y) {
-		return false
+	if l.EventTransparent || !bounds.Contains(x, y) {
+		return 0, 0, false
 	}
 	localX, localY := x-absoluteX, y-absoluteY
 	if l.clipSet && !l.clip.Contains(localX, localY) {
-		return false
+		return 0, 0, false
 	}
-	sx, sy := localX-l.ImageLeft, localY-l.ImageTop
-	if sx < 0 || sy < 0 || sx >= l.ImageWidth || sy >= l.ImageHeight {
-		return false
-	}
+	sx, sy = localX-l.ImageLeft, localY-l.ImageTop
+	return sx, sy, sx >= 0 && sy >= 0 && sx < l.ImageWidth && sy < l.ImageHeight
+}
+
+func layerHitPixel(l *Layer, sx, sy int32) bool {
 	if l.Hit != HitProvince {
 		if alpha, ok := deferredStretchHitAlpha(l, sx, sy); ok {
 			return int(alpha)*int(l.Opacity)/255 >= l.HitThreshold

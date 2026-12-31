@@ -21,6 +21,10 @@ const (
 	gpuTextureSource
 	gpuTextureRule
 	gpuTextureOperationSource
+	gpuMotionTargetRole
+	gpuMotionAtlasRole
+	gpuMotionStreamRole
+	gpuTransitionTargetsRole
 )
 
 type gpuTextureKey struct {
@@ -134,6 +138,7 @@ type GPUCompositor struct {
 	motionFrame         uint64
 	stateHash           uint64
 	stateHashValid      bool
+	stats               *renderStats
 }
 
 var gpuReplaceBlend = ebiten.Blend{
@@ -302,42 +307,12 @@ func (c *GPUCompositor) Deallocate() {
 	}
 	c.usedTextures = nil
 	c.pooledBytes = 0
-	for id, target := range c.motionTargets {
-		if target != nil {
-			target.Deallocate()
-		}
-		delete(c.motionTargets, id)
-	}
-	for id, atlas := range c.motionAtlases {
-		if atlas != nil && atlas.texture != nil {
-			atlas.texture.Deallocate()
-		}
-		delete(c.motionAtlases, id)
-	}
+	c.evictUnusedTargets()
 	for key, atlas := range c.sharedMotionAtlases {
 		if atlas != nil && atlas.texture != nil {
 			atlas.texture.Deallocate()
 		}
 		delete(c.sharedMotionAtlases, key)
-	}
-	for id, stream := range c.motionStreams {
-		if stream != nil && stream.image != nil {
-			stream.image.Deallocate()
-		}
-		delete(c.motionStreams, id)
-	}
-	for id, targets := range c.transitionTargets {
-		if targets != nil {
-			for _, endpoint := range []*gpuTransitionEndpoint{&targets.destination, &targets.source} {
-				if endpoint.image != nil {
-					endpoint.image.Deallocate()
-				}
-				if endpoint.scratch != nil {
-					endpoint.scratch.Deallocate()
-				}
-			}
-		}
-		delete(c.transitionTargets, id)
 	}
 	c.shaders = nil
 	c.crossfade, c.universal, c.imageOp, c.copyOp = nil, nil, nil, nil
@@ -363,8 +338,7 @@ func (c *GPUCompositor) ensureTargets(width, height int, background [4]uint8) er
 	}
 	bg := color.RGBA{R: background[0], G: background[1], B: background[2], A: background[3]}
 	c.front.Fill(bg)
-	// Shader paths replace the complete back target through copyFrontToBack
-	// before drawing. Filling it here would repeat a full-frame GPU clear.
+	// Each shader pass overwrites the whole back target or copies front first.
 	return nil
 }
 
@@ -440,6 +414,43 @@ func (c *GPUCompositor) evictUnusedTextures() {
 		}
 		c.releaseGPUTexture(texture)
 		delete(c.textures, key)
+	}
+}
+
+// Per-layer render targets are separate from the pooled source textures.
+// A stable frame skips the entire sweep, retaining everything it still uses.
+func (c *GPUCompositor) evictUnusedTargets() {
+	for id, target := range c.motionTargets {
+		if _, used := c.usedTextures[gpuTextureKey{id: id, role: gpuMotionTargetRole}]; !used {
+			target.Deallocate()
+			delete(c.motionTargets, id)
+		}
+	}
+	for id, atlas := range c.motionAtlases {
+		if _, used := c.usedTextures[gpuTextureKey{id: id, role: gpuMotionAtlasRole}]; !used {
+			if atlas.texture != nil {
+				atlas.texture.Deallocate()
+			}
+			delete(c.motionAtlases, id)
+		}
+	}
+	for id, stream := range c.motionStreams {
+		if _, used := c.usedTextures[gpuTextureKey{id: id, role: gpuMotionStreamRole}]; !used {
+			stream.image.Deallocate()
+			delete(c.motionStreams, id)
+		}
+	}
+	for id, targets := range c.transitionTargets {
+		if _, used := c.usedTextures[gpuTextureKey{id: id, role: gpuTransitionTargetsRole}]; used {
+			continue
+		}
+		for _, endpoint := range []*gpuTransitionEndpoint{&targets.destination, &targets.source} {
+			if endpoint.image != nil {
+				endpoint.image.Deallocate()
+				endpoint.scratch.Deallocate()
+			}
+		}
+		delete(c.transitionTargets, id)
 	}
 }
 
@@ -521,10 +532,11 @@ func (c *GPUCompositor) texture(key gpuTextureKey, width, height int32, src []by
 		if partial {
 			upload := c.scratch(int(dirty.Width) * int(dirty.Height) * 4)
 			premultipliedRegion(src, width, dirty, upload, opaque)
-			t.image.SubImage(image.Rect(int(dirty.X), int(dirty.Y), int(dirty.Right()), int(dirty.Bottom()))).(*ebiten.Image).WritePixels(upload)
+			region := image.Rect(int(dirty.X), int(dirty.Y), int(dirty.Right()), int(dirty.Bottom()))
+			c.stats.writePixels(c.stats.subImage(t.image, region), upload)
 		} else {
 			upload := c.premultipliedUpload(src, opaque)
-			t.image.WritePixels(upload)
+			c.stats.writePixels(t.image, upload)
 		}
 		t.hash = hash
 		t.opsHash = ^uint64(0)
@@ -581,7 +593,7 @@ func (c *GPUCompositor) textureWithImageOps(key gpuTextureKey, width, height int
 		c.textures[key] = t
 	}
 	if t.hash != baseHash || t.opaque != opaque || !t.uploaded {
-		t.base.WritePixels(c.premultipliedUpload(src, opaque))
+		c.stats.writePixels(t.base, c.premultipliedUpload(src, opaque))
 		t.hash = baseHash
 		t.opaque = opaque
 		t.uploaded = true
@@ -789,8 +801,17 @@ func boolToInt(value bool) int {
 	return 0
 }
 
-func (c *GPUCompositor) copyFrontToBack() {
+// The shader reads front and replaces every pixel inside the quad. Only a
+// partial quad needs the previous contents outside its destination rectangle.
+func (c *GPUCompositor) prepareBack(ax, ay, imageLeft, imageTop int32, x0, y0, x1, y1 int64) {
+	left, top := int64(ax)+int64(imageLeft), int64(ay)+int64(imageTop)
+	if left+x0 == 0 && top+y0 == 0 && left+x1 == int64(c.width) && top+y1 == int64(c.height) {
+		return
+	}
 	c.back.DrawImage(c.front, &ebiten.DrawImageOptions{Blend: gpuReplaceBlend})
+	if c.stats != nil {
+		c.stats.gpuTargetCopies++
+	}
 }
 
 func (c *GPUCompositor) shaderUniforms() map[string]any {
@@ -889,9 +910,9 @@ func (c *GPUCompositor) writeMotionAtlasEntry(atlas *gpuMotionAtlas, entry *gpuM
 		return
 	}
 	entry.storage = motionAtlasStorageRect(entry)
-	storage := atlas.texture.SubImage(entry.storage).(*ebiten.Image)
+	storage := c.stats.subImage(atlas.texture, entry.storage)
 	entry.upload = append([]byte(nil), upload...)
-	storage.WritePixels(entry.upload)
+	c.stats.writePixels(storage, entry.upload)
 	entry.view = atlas.texture.SubImage(entry.rect).(*ebiten.Image)
 }
 
@@ -1010,7 +1031,7 @@ func (c *GPUCompositor) rebuildMotionAtlas(atlas *gpuMotionAtlas) {
 				padded := c.motionPaddedUpload(entry.upload, entry.width, entry.height)
 				entry.upload = append([]byte(nil), padded...)
 			}
-			texture.SubImage(entry.storage).(*ebiten.Image).WritePixels(entry.upload)
+			c.stats.writePixels(c.stats.subImage(texture, entry.storage), entry.upload)
 			entry.view = texture.SubImage(entry.rect).(*ebiten.Image)
 		} else if entry.view != nil {
 			copyMotionAtlasEntry(texture, entry.view, entry.rect, atlas.padding)
@@ -1131,6 +1152,7 @@ func (c *GPUCompositor) motionAtlasFor(nodeID runtime.LayerID, key string) (*gpu
 		if c.motionAtlases == nil {
 			c.motionAtlases = make(map[runtime.LayerID]*gpuMotionAtlas)
 		}
+		c.usedTextures[gpuTextureKey{id: nodeID, role: gpuMotionAtlasRole}] = struct{}{}
 		atlas := c.motionAtlases[nodeID]
 		if atlas == nil {
 			atlas = &gpuMotionAtlas{entries: make(map[string]*gpuMotionAtlasEntry)}
@@ -1157,6 +1179,7 @@ func (c *GPUCompositor) composeMotion(node runtime.RenderNode) (*ebiten.Image, e
 	if c.motionTargets == nil {
 		c.motionTargets = make(map[runtime.LayerID]*ebiten.Image)
 	}
+	c.usedTextures[gpuTextureKey{id: node.ID, role: gpuMotionTargetRole}] = struct{}{}
 	target := c.motionTargets[node.ID]
 	if target == nil || target.Bounds().Dx() != int(node.ImageWidth) || target.Bounds().Dy() != int(node.ImageHeight) {
 		if target != nil {
@@ -1890,7 +1913,8 @@ func (c *GPUCompositor) motionStreamSource(nodeID runtime.LayerID, draw runtime.
 		c.motionStreams[nodeID] = stream
 	}
 	upload := c.motionUpload(draw.RGBA, draw.Opaque, draw.Premultiplied)
-	stream.image.WritePixels(upload)
+	c.usedTextures[gpuTextureKey{id: nodeID, role: gpuMotionStreamRole}] = struct{}{}
+	c.stats.writePixels(stream.image, upload)
 	return stream.image, nil
 }
 
@@ -1947,11 +1971,6 @@ func gpuMotionBlend(mode runtime.MotionBlendMode) ebiten.Blend {
 	return ebiten.BlendSourceOver
 }
 
-func (c *GPUCompositor) transitionCoversTarget(ax, ay, imageLeft, imageTop, x0, y0, x1, y1 int32) bool {
-	return ax+imageLeft+x0 == 0 && ay+imageTop+y0 == 0 &&
-		ax+imageLeft+x1 == int32(c.width) && ay+imageTop+y1 == int32(c.height)
-}
-
 func (c *GPUCompositor) composeTransitionEndpoint(id runtime.LayerID, plan *runtime.RenderPlan, endpoint *gpuTransitionEndpoint) (*ebiten.Image, error) {
 	if plan == nil || endpoint == nil || len(plan.Nodes) == 0 || plan.Width <= 0 || plan.Height <= 0 {
 		return nil, fmt.Errorf("invalid GPU transition endpoint for layer %d", id)
@@ -2000,6 +2019,7 @@ func (c *GPUCompositor) transitionEndpointImages(node runtime.RenderNode, transi
 	if transition == nil || transition.DestinationPlan == nil || transition.SourcePlan == nil {
 		return nil, nil, fmt.Errorf("GPU transition layer %d has no endpoint plans", node.ID)
 	}
+	c.usedTextures[gpuTextureKey{id: node.ID, role: gpuTransitionTargetsRole}] = struct{}{}
 	targets := c.transitionTargets[node.ID]
 	if targets == nil {
 		targets = &gpuTransitionTargets{}
@@ -2107,6 +2127,7 @@ func (c *GPUCompositor) drawNode(plan runtime.RenderPlan, index int, targetType 
 				uniforms["Opaque"] = boolToFloat(tr.Opaque)
 				uniforms["ZeroDestinationOpaque"] = boolToFloat(tr.ZeroDestinationOpaque)
 				uniforms["LayerOpacity"] = float32(n.Opacity) / 255
+				c.prepareBack(ax, ay, renderImageLeft, renderImageTop, x0, y0, x1, y1)
 				if tr.Method == runtime.RenderTransitionUniversal {
 					rule, err := c.ruleTexture(n.ID, tr)
 					if err != nil {
@@ -2118,15 +2139,9 @@ func (c *GPUCompositor) drawNode(plan runtime.RenderPlan, index int, targetType 
 					c.ruleOrigin[0], c.ruleOrigin[1] = float32(ax+renderImageLeft), float32(ay+renderImageTop)
 					uniforms["RuleOrigin"] = c.ruleOrigin[:]
 					images := [4]*ebiten.Image{c.front, dest, src, rule}
-					if !c.transitionCoversTarget(ax, ay, renderImageLeft, renderImageTop, int32(x0), int32(y0), int32(x1), int32(y1)) {
-						c.copyFrontToBack()
-					}
 					c.drawQuad(c.back, shader, images, float32(ax+renderImageLeft+int32(x0)), float32(ay+renderImageTop+int32(y0)), float32(ax+renderImageLeft+int32(x1)), float32(ay+renderImageTop+int32(y1)), float32(ax+renderImageLeft), float32(ay+renderImageTop), uniforms)
 				} else {
 					images := [4]*ebiten.Image{c.front, dest, src, nil}
-					if !c.transitionCoversTarget(ax, ay, renderImageLeft, renderImageTop, int32(x0), int32(y0), int32(x1), int32(y1)) {
-						c.copyFrontToBack()
-					}
 					c.drawQuad(c.back, shader, images, float32(ax+renderImageLeft+int32(x0)), float32(ay+renderImageTop+int32(y0)), float32(ax+renderImageLeft+int32(x1)), float32(ay+renderImageTop+int32(y1)), float32(ax+renderImageLeft), float32(ay+renderImageTop), uniforms)
 				}
 				c.front, c.back = c.back, c.front
@@ -2176,7 +2191,7 @@ func (c *GPUCompositor) drawNode(plan runtime.RenderPlan, index int, targetType 
 						if shader == nil {
 							return fmt.Errorf("unsupported GPU layer type %d", n.Type)
 						}
-						c.copyFrontToBack()
+						c.prepareBack(ax, ay, n.ImageLeft, n.ImageTop, x0, y0, x1, y1)
 						uniforms := c.shaderUniforms()
 						uniforms["Mode"] = float32(n.Type)
 						uniforms["TargetType"] = float32(targetType)
@@ -2365,7 +2380,7 @@ func (c *GPUCompositor) ruleTexture(id runtime.LayerID, tr *runtime.RenderTransi
 		for i, value := range tr.Rule {
 			upload[i*4], upload[i*4+1], upload[i*4+2], upload[i*4+3] = value, 0, 0, 255
 		}
-		t.image.WritePixels(upload)
+		c.stats.writePixels(t.image, upload)
 		t.hash = tr.RuleHash
 	}
 	return t.image, nil
@@ -2378,6 +2393,7 @@ func (c *GPUCompositor) Compose(plan runtime.RenderPlan) (*ebiten.Image, error) 
 	if plan.Width <= 0 || plan.Height <= 0 {
 		return nil, fmt.Errorf("invalid render-plan dimensions %dx%d", plan.Width, plan.Height)
 	}
+	c.stateHashValid = false
 	if err := c.ensureTargets(int(plan.Width), int(plan.Height), plan.Background); err != nil {
 		return nil, err
 	}
@@ -2390,35 +2406,22 @@ func (c *GPUCompositor) Compose(plan runtime.RenderPlan) (*ebiten.Image, error) 
 		}
 	}
 	c.evictUnusedTextures()
+	c.evictUnusedTargets()
 	c.evictSharedMotionAtlases()
+	c.stateHash, c.stateHashValid = plan.StateHash, plan.StateHashValid
+	if c.stats != nil {
+		c.stats.changedFrames++
+	}
 	return c.front, nil
 }
 
 func (c *GPUCompositor) composeStable(plan runtime.RenderPlan) (*ebiten.Image, error) {
-	if c == nil {
-		return nil, fmt.Errorf("nil GPU compositor")
-	}
-	if plan.Width <= 0 || plan.Height <= 0 {
-		return nil, fmt.Errorf("invalid render-plan dimensions %dx%d", plan.Width, plan.Height)
-	}
-	if plan.StateHashValid && c.stateHashValid && c.stateHash == plan.StateHash {
+	if c != nil && plan.StateHashStable && plan.StateHashValid && c.stateHashValid && c.stateHash == plan.StateHash &&
+		c.width == int(plan.Width) && c.height == int(plan.Height) {
+		if c.stats != nil {
+			c.stats.gpuReuses++
+		}
 		return c.front, nil
 	}
-	image, err := c.Compose(plan)
-	if err != nil {
-		return nil, err
-	}
-	if plan.StateHashValid {
-		c.stateHash = plan.StateHash
-		c.stateHashValid = true
-	} else {
-		c.stateHashValid = false
-	}
-	return image, nil
-}
-
-func (c *GPUCompositor) invalidateStateCache() {
-	if c != nil {
-		c.stateHashValid = false
-	}
+	return c.Compose(plan)
 }

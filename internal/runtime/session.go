@@ -86,6 +86,7 @@ type Session struct {
 	videoScratch                 map[tjs.ObjectID]*VideoOverlay
 	soundIDsScratch              []tjs.ObjectID
 	soundScratch                 map[tjs.ObjectID]*WaveSoundBuffer
+	lastCaptureDuration          time.Duration
 	gpuCapture                   bool
 	gpuPlan                      RenderPlan
 	gpuPlanCacheValid            bool
@@ -1381,6 +1382,10 @@ func (s *Session) TickForPresentationWithAudioDelta(timeMS, audioMilliseconds ui
 	return s.tickForPresentation(timeMS, &audioMilliseconds)
 }
 
+// LastCaptureDuration reports the capture portion of the last presentation
+// tick when runtime timing is enabled. It is included in the tick duration.
+func (s *Session) LastCaptureDuration() time.Duration { return s.lastCaptureDuration }
+
 func (s *Session) tickForPresentation(timeMS uint64, audioMilliseconds *uint64) (FrameSnapshot, error) {
 	if err := s.checkOpen(); err != nil {
 		return FrameSnapshot{}, err
@@ -1399,7 +1404,8 @@ func (s *Session) tickForPresentation(timeMS uint64, audioMilliseconds *uint64) 
 	}
 	profile := os.Getenv("KRKRGO_RENDER_STATS") != "" || StallTraceEnabled()
 	tickStarted := time.Time{}
-	var mixerTime, advanceTime, dispatchTime, transitionTime, captureTime, completionTime time.Duration
+	s.lastCaptureDuration = 0
+	var mixerTime, advanceTime, dispatchTime, transitionTime, completionTime time.Duration
 	if profile {
 		tickStarted = time.Now()
 	}
@@ -1464,7 +1470,7 @@ func (s *Session) tickForPresentation(timeMS uint64, audioMilliseconds *uint64) 
 	}
 	frame, err := s.captureFrameFor(true, false)
 	if profile {
-		captureTime = time.Since(stageStarted)
+		s.lastCaptureDuration = time.Since(stageStarted)
 	}
 	if err != nil {
 		restore()
@@ -1489,7 +1495,7 @@ func (s *Session) tickForPresentation(timeMS uint64, audioMilliseconds *uint64) 
 		}
 		if elapsed >= threshold {
 			log.Printf("krkrgo runtime tick stages: elapsed=%s audio_mix=%s advance_clock=%s dispatch_events=%s layer_transitions=%s capture_frame=%s transition_completion=%s",
-				elapsed, mixerTime, advanceTime, dispatchTime, transitionTime, captureTime, completionTime)
+				elapsed, mixerTime, advanceTime, dispatchTime, transitionTime, s.lastCaptureDuration, completionTime)
 		}
 	}
 	s.deferTransitionCompletions = false
@@ -2077,13 +2083,8 @@ func (s *Session) gpuPlanReusable() bool {
 		s.gpuPlanCacheBackground != s.Services.Compositor.Background {
 		return false
 	}
-	if s.Services.playingVideoCount() != 0 {
+	if !s.Services.videoOverlaysMatch(s.gpuPlan.Nodes) {
 		return false
-	}
-	for _, node := range s.gpuPlan.Nodes {
-		if node.VideoOverlay {
-			return false
-		}
 	}
 	for _, dependency := range s.gpuPlanCacheBitmaps {
 		if dependency.bitmap == nil || dependency.bitmap.imageRevision() != dependency.revision {
@@ -2102,6 +2103,8 @@ func (s *Session) rememberGPUPlanCache() {
 	root := s.Services.Compositor.Root
 	s.gpuPlanCacheValid = root != nil
 	s.gpuPlanCacheRoot = root
+	clear(s.gpuPlanCacheBitmaps)
+	clear(s.gpuPlanCacheLayers)
 	s.gpuPlanCacheBitmaps = s.gpuPlanCacheBitmaps[:0]
 	s.gpuPlanCacheLayers = s.gpuPlanCacheLayers[:0]
 	if root == nil {
@@ -2186,15 +2189,12 @@ func (s *Session) captureFrameFor(forPresentation, borrowed bool) (FrameSnapshot
 			s.gpuPlan.StateHashStable = true
 			return FrameSnapshot{}, nil
 		}
-		s.gpuPlan = RenderPlan{
-			Nodes:        s.gpuPlan.Nodes[:0],
-			ChildIndices: s.gpuPlan.ChildIndices[:0],
-		}
-		plan, err := s.Services.captureRenderPlanInto(&s.gpuPlan)
-		if err != nil {
+		// Rebuilding overwrites the borrowed slices, even on a failed capture.
+		s.gpuPlanCacheValid = false
+		s.gpuPlan.StateHashValid = false
+		if _, err := s.Services.captureRenderPlanInto(&s.gpuPlan); err != nil {
 			return FrameSnapshot{}, err
 		}
-		s.gpuPlan = plan
 		s.rememberGPUPlanCache()
 		return FrameSnapshot{}, nil
 	}

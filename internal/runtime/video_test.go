@@ -133,7 +133,6 @@ func TestRenderPlanIncludesDynamicVideoOverlayAfterLayerTree(t *testing.T) {
 	}
 }
 
-
 func TestVideoSidecarUnavailableSkipsOpenAndTransport(t *testing.T) {
 	v := NewVideoOverlay()
 	if err := v.failOpen("movies/logo.wmv", ffmpeg.ErrUnavailable); err != nil {
@@ -325,6 +324,182 @@ func runtimeMPEGFixture() []byte {
 		packet[4+len(pes)+i] = 0xff
 	}
 	return packet
+}
+
+// heldFFmpegVideo opens the single-frame MPEG fixture, binds a layer and
+// starts playback so the first publication has already happened.
+func heldFFmpegVideo(t *testing.T) (*VideoOverlay, *Layer) {
+	t.Helper()
+	requireFFmpegSidecar(t)
+	v := NewVideoOverlay()
+	if err := v.Open("movies/hold.mpg", runtimeMPEGFixture()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(v.Close)
+	layer := NewLayer(21)
+	if err := v.SetLayer(0, layer); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Play(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Advance(0); err != nil {
+		t.Fatal(err)
+	}
+	return v, layer
+}
+
+func TestVideoFFmpegAdvanceSkipsDuplicateLayerPublication(t *testing.T) {
+	v, layer := heldFFmpegVideo(t)
+	if err := v.Advance(10); err != nil {
+		t.Fatal(err)
+	}
+	pixel := layer.RGBA[0]
+	layer.RGBA[0] ^= 0xff
+	if err := v.Advance(20); err != nil {
+		t.Fatal(err)
+	}
+	if layer.RGBA[0] == pixel {
+		t.Fatal("Advance republished an unchanged frame to the layer")
+	}
+	frame, ok := v.CurrentFrame()
+	if !ok || frame.Index != v.Frame() || frame.Width != 16 || len(frame.RGBA) != 16*16*4 {
+		t.Fatalf("held frame = %+v ok=%t, want the frame at index %d", frame, ok, v.Frame())
+	}
+}
+
+func TestVideoFFmpegLayerRebindForcesFramePublication(t *testing.T) {
+	v, layer := heldFFmpegVideo(t)
+	frame, _ := v.CurrentFrame()
+	layer.RGBA[0] ^= 0xff
+	if err := v.SetLayer(0, layer); err != nil {
+		t.Fatal(err)
+	}
+	if layer.RGBA[0] != frame.RGBA[0] {
+		t.Fatal("rebinding the same layer did not republish the held frame")
+	}
+	second := NewLayer(22)
+	if err := v.SetLayer(0, second); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(second.RGBA, frame.RGBA) {
+		t.Fatal("newly bound layer did not receive the held frame")
+	}
+}
+
+func TestVideoFFmpegSeekAndSetFrameForceFramePublication(t *testing.T) {
+	v, layer := heldFFmpegVideo(t)
+	frame, _ := v.CurrentFrame()
+	layer.RGBA[0] ^= 0xff
+	if err := v.Seek(0); err != nil {
+		t.Fatal(err)
+	}
+	if layer.RGBA[0] != frame.RGBA[0] {
+		t.Fatal("Seek did not republish the frame to the layer")
+	}
+	layer.RGBA[0] ^= 0xff
+	if err := v.SetFrame(0); err != nil {
+		t.Fatal(err)
+	}
+	if layer.RGBA[0] != frame.RGBA[0] {
+		t.Fatal("SetFrame did not republish the frame to the layer")
+	}
+}
+
+func TestVideoLayerRebindRepublishesSoftwareFrame(t *testing.T) {
+	v := testVideo(t)
+	layer := NewLayer(23)
+	if err := v.SetLayer(0, layer); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.SetFrame(1); err != nil {
+		t.Fatal(err)
+	}
+	if layer.RGBA[0] != 1 {
+		t.Fatalf("software frame pixel = %d, want 1", layer.RGBA[0])
+	}
+	layer.RGBA[0] = 200
+	if err := v.SetLayerWithAlpha(0, layer, false); err != nil {
+		t.Fatal(err)
+	}
+	if layer.RGBA[0] != 1 {
+		t.Fatalf("rebound software frame pixel = %d, want 1", layer.RGBA[0])
+	}
+}
+
+func TestRegisterVideoGuardsAudioMixerAgainstConcurrentMix(t *testing.T) {
+	services := DefaultServices()
+	if err := services.RegisterVideo(1, NewVideoOverlay()); err != nil {
+		t.Fatal(err)
+	}
+	mixing := make(chan struct{})
+	go func() {
+		defer close(mixing)
+		for range 500 {
+			services.audioMu.Lock()
+			_, err := services.AudioMixer.Mix(1)
+			services.audioMu.Unlock()
+			if err != nil {
+				t.Errorf("concurrent mix: %v", err)
+				return
+			}
+		}
+	}()
+	for range 200 {
+		if err := services.RegisterVideo(1, NewVideoOverlay()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-mixing
+	video := testVideo(t)
+	if err := services.RegisterVideo(1, video); err != nil {
+		t.Fatal(err)
+	}
+	if err := video.QueueAudio(VideoAudioBlock{SampleRate: OutputRate, Channels: 1, Samples: []float32{0.25}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := video.Play(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := services.AudioMixer.Mix(1)
+	if err != nil || len(out) != 2 || out[0] != 0.25 || out[1] != 0.25 {
+		t.Fatalf("replacement video output = %v, err=%v", out, err)
+	}
+}
+
+func TestVideoTickSnapshotRestoresFrameAndConsumedAudio(t *testing.T) {
+	video := testVideo(t)
+	if err := video.SetFrame(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := video.Play(); err != nil {
+		t.Fatal(err)
+	}
+	if err := video.QueueAudio(VideoAudioBlock{SampleRate: OutputRate, Channels: 1, Samples: []float32{0.25}}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := snapshotVideo(video)
+	frame, _ := video.CurrentFrame()
+	frame.RGBA[0] = 255
+	video.AudioBlocks()[0].Samples[0] = -1
+	mixer := NewAudioMixer()
+	mixer.AddVideo(video)
+	if _, err := mixer.Mix(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := video.QueueAudio(VideoAudioBlock{SampleRate: OutputRate, Channels: 1, Samples: []float32{-0.5}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := video.SetFrame(2); err != nil {
+		t.Fatal(err)
+	}
+	restoreVideoSnapshot(snapshot)
+	if got, ok := video.CurrentFrame(); !ok || got.Index != 1 || got.RGBA[0] != 1 {
+		t.Fatalf("restored frame = %+v, ok=%t", got, ok)
+	}
+	if blocks := video.AudioBlocks(); len(blocks) != 1 || blocks[0].Samples[0] != 0.25 {
+		t.Fatalf("restored audio = %+v", blocks)
+	}
 }
 
 func TestVideoWindowsMediaRequiresFFmpeg(t *testing.T) {

@@ -45,41 +45,56 @@ func (d *Decoder) decodeAllAudio(maxFrames int) (PCM, error) {
 	}
 	d.audioUnlimited = true
 	defer func() { d.audioUnlimited = false }()
-	blocks := make([]AudioBlock, 0, 16)
+	samples := make([]int16, 0, d.audioSampleHint(maxFrames))
 	frames := 0
+	convert := func(blocks []AudioBlock) error {
+		for _, block := range blocks {
+			blockFrames := len(block.Samples) / int(block.Channels)
+			if blockFrames > maxFrames-frames {
+				return fmt.Errorf("%w: decoded audio exceeds frame limit", ErrMalformed)
+			}
+			frames += blockFrames
+			for _, sample := range block.Samples {
+				samples = append(samples, floatToInt16(sample))
+			}
+		}
+		return nil
+	}
 	for !d.eof {
 		if err := d.readPacket(); err != nil {
 			return PCM{}, err
 		}
-		newBlocks := d.takeAudio()
-		for _, block := range newBlocks {
-			blockFrames := len(block.Samples) / int(block.Channels)
-			if blockFrames > maxFrames-frames {
-				return PCM{}, fmt.Errorf("%w: decoded audio exceeds frame limit", ErrMalformed)
-			}
-			frames += blockFrames
-			blocks = append(blocks, block)
+		if err := convert(d.takeAudio()); err != nil {
+			return PCM{}, err
 		}
 	}
-	for _, block := range d.takeAudio() {
-		blockFrames := len(block.Samples) / int(block.Channels)
-		if blockFrames > maxFrames-frames {
-			return PCM{}, fmt.Errorf("%w: decoded audio exceeds frame limit", ErrMalformed)
-		}
-		frames += blockFrames
-		blocks = append(blocks, block)
+	if err := convert(d.takeAudio()); err != nil {
+		return PCM{}, err
 	}
 	pcm := PCM{Channels: uint8(d.audio.channels), SampleRate: uint32(d.audio.sampleRate)}
 	if pcm.Channels == 0 || pcm.SampleRate == 0 {
 		return PCM{}, fmt.Errorf("%w: invalid audio metadata", ErrMalformed)
 	}
-	pcm.Samples = make([]int16, 0, frames*int(pcm.Channels))
-	for _, block := range blocks {
-		for _, sample := range block.Samples {
-			pcm.Samples = append(pcm.Samples, floatToInt16(sample))
-		}
-	}
+	pcm.Samples = samples
 	return pcm, nil
+}
+
+// maxAudioPreallocSamples bounds the int16 preallocation derived from media
+// metadata: container durations are untrusted, so larger estimates fall back
+// to append-driven growth instead of a speculative allocation.
+const maxAudioPreallocSamples = 1 << 20
+
+func (d *Decoder) audioSampleHint(maxFrames int) int {
+	rate, channels := d.audio.sampleRate, d.audio.channels
+	if rate <= 0 || rate > 768000 || channels <= 0 || channels > 2 || maxFrames <= 0 {
+		return 0
+	}
+	// Even at one sample per second this duration fills the entire hint.
+	// Clamp both untrusted factors before multiplying, including on 32-bit hosts.
+	duration := min(d.metadata.DurationMS, maxAudioPreallocSamples*1000)
+	samples := duration * uint64(rate) * uint64(channels) / 1000
+	limit := min(maxFrames, maxAudioPreallocSamples/channels) * channels
+	return int(min(samples, uint64(limit)))
 }
 
 func floatToInt16(sample float32) int16 {
