@@ -401,7 +401,8 @@ func (d *Decoder) readPacket() error {
 	if d.packet == 0 {
 		return fmt.Errorf("%w: packet is unavailable", ErrClosed)
 	}
-	if ret := d.api.avReadFrame(d.format, d.packet); ret < 0 {
+	ret := d.api.avReadFrame(d.format, d.packet)
+	if ret == avErrorEOF {
 		if !d.drained {
 			if err := d.drain(); err != nil {
 				return err
@@ -409,6 +410,9 @@ func (d *Decoder) readPacket() error {
 		}
 		d.eof = true
 		return nil
+	}
+	if ret < 0 {
+		return fmt.Errorf("%w: av_read_frame returned %d", ErrMalformed, ret)
 	}
 	packet := (*avPacketABI)(unsafe.Pointer(d.packet))
 	if packet.Size < 0 || packet.Size > MaxPacketBytes {

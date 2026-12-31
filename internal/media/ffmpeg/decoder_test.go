@@ -1,7 +1,9 @@
 package ffmpeg
 
 import (
+	"errors"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -63,9 +65,31 @@ func TestDecodePacketRetriesWhenSendReturnsAgain(t *testing.T) {
 	runtime.KeepAlive(sample)
 }
 
+func TestDecodeUntilReportsDemuxError(t *testing.T) {
+	decoder := &Decoder{
+		api: &api{avReadFrame: func(uintptr, uintptr) int32 {
+			return -1094995529 // AVERROR_INVALIDDATA
+		}},
+		packet: 1,
+	}
+	_, _, err := decoder.DecodeUntil(0)
+	if !errors.Is(err, ErrMalformed) || !strings.Contains(err.Error(), "av_read_frame returned -1094995529") {
+		t.Fatalf("decode until = %v, want malformed input with the original demux error code", err)
+	}
+}
+
 func TestDrainRetriesNullPacketAfterEAGAIN(t *testing.T) {
 	decoder, _, frame, sample := newFakeAudioDecoder()
 	sendCalls, receiveCalls := 0, 0
+	decoder.packet = 1
+	read := false
+	decoder.api.avReadFrame = func(uintptr, uintptr) int32 {
+		if read {
+			t.Fatal("read packet again after demux EOF")
+		}
+		read = true
+		return avErrorEOF
+	}
 	decoder.api.avcodecSendPacket = func(uintptr, uintptr) int32 {
 		sendCalls++
 		if sendCalls == 1 {
@@ -89,17 +113,15 @@ func TestDrainRetriesNullPacketAfterEAGAIN(t *testing.T) {
 		}
 	}
 
-	if err := decoder.drain(); err != nil {
-		t.Fatalf("drain = %v", err)
+	pcm, err := decoder.decodeAllAudio(2)
+	if err != nil {
+		t.Fatalf("decode all audio = %v", err)
 	}
 	if sendCalls != 2 {
 		t.Fatalf("null packet send calls = %d, want retry after EAGAIN", sendCalls)
 	}
-	if !decoder.drained {
-		t.Fatal("decoder was not marked drained")
-	}
-	if len(decoder.audioOut) != 2 || decoder.audioOut[0].Samples[0] != 0.25 || decoder.audioOut[1].Samples[0] != 0.5 {
-		t.Fatalf("drained audio = %+v, want both pending frames", decoder.audioOut)
+	if len(pcm.Samples) != 2 || pcm.Samples[0] != 8191 || pcm.Samples[1] != 16383 {
+		t.Fatalf("decoded audio = %v, want both pending samples in order", pcm.Samples)
 	}
 	runtime.KeepAlive(frame)
 	runtime.KeepAlive(sample)
