@@ -43,6 +43,7 @@ type Game struct {
 	clockRemainder       time.Duration
 	timeMS               uint64
 	windowID             uint64
+	cursorDevice         *gameCursorDevice
 	resizeWindow         func(int, int)
 	initialWindowSizeSet bool
 	initialWindowWidth   int
@@ -358,7 +359,8 @@ func newGameWithRenderer(session *runtime.Session, mode rendererMode) *Game {
 	game.renderStats.stallTrace = runtime.StallTraceEnabled()
 	if session != nil && session.Services != nil {
 		game.windowID = session.Services.MainWindow
-		session.Services.SetCursorDevice(newCursorDevice())
+		game.cursorDevice = &gameCursorDevice{CursorDevice: newCursorDevice(), game: game}
+		session.Services.SetCursorDevice(game.cursorDevice)
 	}
 	game.initTextComposer()
 	return game
@@ -521,6 +523,7 @@ func (g *Game) Update() error {
 		g.startupFirstUpdate = true
 		g.logStartupPhase("first-update")
 	}
+	g.cursorDevice.refresh()
 	g.runtimeEvents = g.poller.PollRuntime(g.runtimeEvents[:0])
 	if g.windowID == 0 {
 		return fmt.Errorf("runtime session has no input window")

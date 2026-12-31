@@ -9,6 +9,13 @@ type CursorDevice interface {
 	SetPosition(x, y int32) error
 }
 
+// CursorCoordinateMapper optionally maps game logical client coordinates to
+// native desktop coordinates and back for a particular window.
+type CursorCoordinateMapper interface {
+	ClientToScreen(windowID uint64, x, y int32) (int32, int32)
+	ScreenToClient(windowID uint64, x, y int32) (int32, int32)
+}
+
 func (s *Services) SetCursorDevice(device CursorDevice) {
 	if s == nil {
 		return
@@ -52,6 +59,28 @@ func (s *Services) setCursorPosition(x, y int32) error {
 	return nil
 }
 
+func (s *Services) clientToScreen(windowID uint64, window *WindowState, x, y int32) (int32, int32) {
+	s.mu.RLock()
+	mapper, ok := s.cursorDevice.(CursorCoordinateMapper)
+	s.mu.RUnlock()
+	if ok {
+		return mapper.ClientToScreen(windowID, x, y)
+	}
+	client := window.ClientRect()
+	return satAdd(client[0], x), satAdd(client[1], y)
+}
+
+func (s *Services) screenToClient(windowID uint64, window *WindowState, x, y int32) (int32, int32) {
+	s.mu.RLock()
+	mapper, ok := s.cursorDevice.(CursorCoordinateMapper)
+	s.mu.RUnlock()
+	if ok {
+		return mapper.ScreenToClient(windowID, x, y)
+	}
+	client := window.ClientRect()
+	return satInt64(int64(x) - int64(client[0])), satInt64(int64(y) - int64(client[1]))
+}
+
 func (s *Services) updateCursorPosition(windowID uint64, event InputEvent) {
 	if s == nil {
 		return
@@ -65,9 +94,7 @@ func (s *Services) updateCursorPosition(windowID uint64, event InputEvent) {
 	if window == nil {
 		return
 	}
-	client := window.ClientRect()
-	x := satAdd(client[0], event.X)
-	y := satAdd(client[1], event.Y)
+	x, y := s.clientToScreen(windowID, window, event.X, event.Y)
 	s.mu.Lock()
 	s.cursorX, s.cursorY = x, y
 	s.cursorKnown = true
@@ -82,15 +109,16 @@ func (s *Services) setLayerCursorPosition(layer *Layer, x, y int32) error {
 		layer.CursorX, layer.CursorY = x, y
 		return nil
 	}
+	localX, localY := x, y
 	for parent := layer; parent.Parent != nil; parent = parent.Parent {
 		x = satAdd(x, parent.Bounds.X)
 		y = satAdd(y, parent.Bounds.Y)
 	}
-	client := window.ClientRect()
-	if err := s.setCursorPosition(satAdd(client[0], x), satAdd(client[1], y)); err != nil {
+	x, y = s.clientToScreen(layer.windowID, window, x, y)
+	if err := s.setCursorPosition(x, y); err != nil {
 		return err
 	}
-	layer.CursorX, layer.CursorY = x, y
+	layer.CursorX, layer.CursorY = localX, localY
 	return nil
 }
 
@@ -103,9 +131,7 @@ func (s *Services) layerCursorPosition(layer *Layer) (int32, int32, bool) {
 		return layer.CursorX, layer.CursorY, true
 	}
 	x, y := s.cursorPosition()
-	client := window.ClientRect()
-	x -= client[0]
-	y -= client[1]
+	x, y = s.screenToClient(layer.windowID, window, x, y)
 	for parent := layer; parent.Parent != nil; parent = parent.Parent {
 		x = satInt64(int64(x) - int64(parent.Bounds.X))
 		y = satInt64(int64(y) - int64(parent.Bounds.Y))

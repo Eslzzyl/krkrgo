@@ -12,14 +12,15 @@ import (
 )
 
 type linuxCursorDevice struct {
-	once        sync.Once
-	display     uintptr
-	root        uintptr
-	openDisplay func(*byte) uintptr
-	defaultRoot func(uintptr) uintptr
-	warpPointer func(uintptr, uintptr, uintptr, int32, int32, uint32, uint32, int32, int32) int32
-	flush       func(uintptr) int32
-	err         error
+	once         sync.Once
+	display      uintptr
+	root         uintptr
+	openDisplay  func(*byte) uintptr
+	defaultRoot  func(uintptr) uintptr
+	warpPointer  func(uintptr, uintptr, uintptr, int32, int32, uint32, uint32, int32, int32) int32
+	queryPointer func(uintptr, uintptr, *uintptr, *uintptr, *int32, *int32, *int32, *int32, *uint32) int32
+	flush        func(uintptr) int32
+	err          error
 }
 
 func newCursorDevice() runtime.CursorDevice { return &linuxCursorDevice{} }
@@ -53,6 +54,7 @@ func (d *linuxCursorDevice) initialize() {
 		d.err = err
 		return
 	}
+	_ = register("XQueryPointer", &d.queryPointer)
 	if err := register("XFlush", &d.flush); err != nil {
 		d.err = err
 		return
@@ -67,6 +69,22 @@ func (d *linuxCursorDevice) initialize() {
 		d.err = fmt.Errorf("XDefaultRootWindow returned nil")
 	}
 }
+
+func (d *linuxCursorDevice) cursorPosition() (float64, float64, bool) {
+	d.once.Do(d.initialize)
+	if d.err != nil || d.queryPointer == nil {
+		return 0, 0, false
+	}
+	var root, child uintptr
+	var rootX, rootY, winX, winY int32
+	var mask uint32
+	if d.queryPointer(d.display, d.root, &root, &child, &rootX, &rootY, &winX, &winY, &mask) == 0 {
+		return 0, 0, false
+	}
+	return float64(rootX), float64(rootY), true
+}
+
+func nativeCursorPixelScale(float64) float64 { return 1 }
 
 func (d *linuxCursorDevice) SetPosition(x, y int32) error {
 	if d == nil {
