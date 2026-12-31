@@ -1,8 +1,10 @@
 # TJS compiler and interpreter optimization report
 
+Historical investigation with implementation snapshots and measurements. File line numbers below refer to those snapshots. See the [runtime reference](../reference/runtime.md) for current TJS behavior and the [headless baseline](../development/performance-headless.md) for reproduction commands.
+
 ## Scope and semantic target
 
-The official C++ implementation at `/Users/eslzzyl/WorkSpace/krkrz/tjs2` is the semantic authority for TJS behavior; Rust is a migration reference only. Go optimizations must preserve observable language semantics, exception/finally and scope unwinding, source locations, execution budgets, tracing, and garbage-collector rooting. The seven production changes below include narrow helper, key-conversion, call-path, and Legacy preparation optimizations. Measurements include local microbenchmarks and a Windows amd64 `testdata/amairo` replay comparison.
+The official [Kirikiri Z TJS implementation](https://github.com/krkrz/krkrz/tree/master/tjs2) is the semantic authority for TJS behavior; Rust is a migration reference only. Go optimizations must preserve observable language semantics, exception/finally and scope unwinding, source locations, execution budgets, tracing, and garbage-collector rooting. The production changes below include narrow helper, key-conversion, call-path, and Legacy preparation optimizations. Measurements include local microbenchmarks and a Windows amd64 `testdata/amairo` replay comparison.
 
 ## C++ and Go execution models
 

@@ -1,5 +1,7 @@
 # 局域网远程游戏资源流式传输评估
 
+本文记录局域网资源服务的设计评估。现行项目存储见 [运行时参考](../reference/runtime.md)；媒体流式读取的实施事项见 [性能与兼容性路线图](../development/performance-roadmap.md)。
+
 ## 1. 结论
 
 `krkrgo` 可以引入基于 C/S 的远程游戏资源传输。客户端继续执行 TJS、KAG、图像合成、音频输出和视频呈现，服务端提供资源清单、资源字节和媒体区段。
@@ -24,7 +26,7 @@
 
 ### 3.1 存储抽象
 
-[`internal/assets/content_storage.go`](../internal/assets/content_storage.go) 已提供 `ContentBackend` 接口：
+[`internal/assets/content_storage.go`](../../internal/assets/content_storage.go) 已提供 `ContentBackend` 接口：
 
 - `Open(path)` 返回随机读取文件和文件大小；
 - `ReadDir(path)` 提供目录清单；
@@ -34,22 +36,22 @@
 
 ### 3.2 XP3 支持
 
-[`internal/assets/storage.go`](../internal/assets/storage.go) 的内容后端可以挂载远程 XP3。XP3 索引和数据段使用 `ReaderAt` 读取，因此远程客户端可以使用 Range 请求取得所需区段。
+[`internal/assets/storage.go`](../../internal/assets/storage.go) 支持通过 `ContentBackend` 挂载 XP3。XP3 索引和数据段使用 `ReaderAt`，因此拟议的 HTTP 后端可以用 Range 请求取得所需区段。
 
 当前 `Storage.Read` 返回完整 `[]byte`。普通资源读取会取得完整文件，XP3 资源读取会取得所需成员数据。这个接口适合脚本、图片和短音频，长音频与视频需要新的读取接口。
 
 ### 3.3 当前媒体路径
 
-- [`internal/media/ffmpeg/decoder.go`](../internal/media/ffmpeg/decoder.go) 使用内存数据创建 FFmpeg 输入源。
-- [`internal/runtime/sound.go`](../internal/runtime/sound.go) 将音频解码为完整 PCM 后交给声音对象。
-- [`internal/runtime/video.go`](../internal/runtime/video.go) 从完整媒体数据创建视频解码器，再持续取得视频帧。
+- [`internal/media/ffmpeg/decoder.go`](../../internal/media/ffmpeg/decoder.go) 使用内存数据创建 FFmpeg 输入源。
+- [`internal/runtime/sound.go`](../../internal/runtime/sound.go) 将音频解码为完整 PCM 后交给声音对象。
+- [`internal/runtime/video.go`](../../internal/runtime/video.go) 从完整媒体数据创建视频解码器，再持续取得视频帧。
 - 图片加载路径读取完整资源，再执行图片解码和图层提交。
 
 当前实现具备媒体解码能力，流式输入仍需要新的数据源和后台调度层。
 
 ### 3.4 已有设计方向
 
-[`docs/launcher.md`](launcher.md) 已记录资源清单、HTTP 存储和本地缓存的未来方向。这与本文方案一致。
+[启动器架构](../reference/platform.md#launcher) 记录了资源清单、HTTP 存储和本地缓存的接入方向。
 
 ## 4. 与完整 XP3 传输的比较
 

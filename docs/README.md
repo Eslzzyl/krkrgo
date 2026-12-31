@@ -1,26 +1,30 @@
-# Porting Documentation
+# Documentation
 
-`krkrgo` incrementally migrates selected Kirikiri/Krkrz behavior to Go. Rust is a migration reference; the official C++ [Kirikiri Z project](https://github.com/krkrz/krkrz) is the semantic and acceptance target. The current source provides bounded surfaces, not complete engine parity.
+See the [project README](../README.md) for quick start, builds, and packaging. The official C++ [Kirikiri Z project](https://github.com/krkrz/krkrz) is the semantic and acceptance target; the Rust port is a migration reference.
 
-Each domain guide links the relevant Go source and records current implementation and gaps against that C++ reference:
+## Reference
 
-- [TJS and KAG](tjs-kag.md)
-- [Assets, storage, and media](assets-storage-media.md)
-- [Runtime and native services](runtime-natives.md)
-- [Graphics, layers, and text](graphics-layer-text.md)
-- [Audio and video](audio-video.md)
-- [Graphics composition: CPU vs GPU](graphics-composition.md)
-- [Frame upscaling](upscaling.md): bilinear, bicubic, and Anime4K frame post-processing.
-- [Modern animation and rendering architecture](modern-animation-rendering.md)
-- [Host, Ebitengine, platforms, and dependencies](host-platform.md)
-- [Verification and cross-cutting gaps](verification-and-gaps.md)
-- [Headless performance baseline](performance-headless.md): reproducible no-window measurements for TJS, CPU composition, assets, and replay.
-- [Engine performance and compatibility roadmap](performance-roadmap.md): remaining work, dependencies, five-platform media support, and acceptance tests.
-- [Launcher architecture](launcher.md), including the MyGo message catalogs used for localization.
-- [Remote asset streaming](remote-asset-streaming.md): LAN C/S delivery, media streaming, caching, and smooth-playback risks.
+Current behavior, implementation entry points, and compatibility limits:
 
-Design notes that are not porting status:
+- [Runtime](reference/runtime.md) — TJS, KAG, native services, storage, and resource formats.
+- [Graphics](reference/graphics.md) — Bitmap, Layer, text, CPU/GPU composition, and [frame upscaling](reference/graphics.md#frame-upscaling).
+- [Audio and video](reference/audio-video.md) — FFmpeg, script-native playback, and device output.
+- [Platform and launcher](reference/platform.md) — desktop and mobile hosting, replay, and launcher localization.
 
-- [Built-in translation](builtin-translation.md): where a dictionary-driven translation layer fits in the current text pipeline.
+## Development
 
-For launch and package navigation, see the [root README](../README.md). Recorded verification scope is in [Verification and cross-cutting gaps](verification-and-gaps.md).
+- [Testing and replay](development/testing.md) — focused checks, deterministic replay, and recorded acceptance.
+- [Performance report](development/performance.md) — real-window measurements, diagnostics, and implemented optimizations. Retains the full report from `77191ea`.
+- [Headless performance baseline](development/performance-headless.md) — benchmark commands, measurements, and evaluated alternatives.
+- [Performance and compatibility roadmap](development/performance-roadmap.md) — priorities, platform work, and acceptance criteria. Retains the full roadmap from `77191ea`.
+
+## Research
+
+Design proposals, historical investigations, and measured alternatives:
+
+- [Built-in translation](research/builtin-translation.md)
+- [Remote asset streaming](research/remote-asset-streaming.md)
+- [Modern animation and rendering](research/modern-animation-rendering.md)
+- [FFmpeg hardware acceleration](research/ffmpeg-gpu-acceleration.md)
+- [TJS compiler and interpreter optimization](research/tjs-optimization.md)
+- [TJS memory optimization](research/tjs-memory-optimization.md)

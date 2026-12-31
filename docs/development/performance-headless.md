@@ -2,7 +2,7 @@
 
 ## 文档定位
 
-本文记录当前 Go 实现的无头性能测量结果，覆盖真实 `amairo` 项目回放、TJS、CPU 合成、host 上传准备、XP3 读取和图片路径。
+本文保留已记录的无头性能基线，覆盖 `amairo` 项目回放、TJS、CPU 合成、host 上传准备、XP3 读取和图片路径。首组结果来自 Windows amd64，后续 Darwin arm64 数据另行标注。实窗统计和测量见 [Performance report](performance.md)。
 
 无头回放使用固定逻辑时间。墙钟耗时包含项目启动、资源扫描、脚本执行、CPU 画面捕获和 replay frame 摘要生成。它适合比较同一环境下的变化，也适合定位 CPU、分配和内存压力。
 
@@ -281,7 +281,7 @@ go test ./internal/host -run '^$' -bench '^BenchmarkUpdatePresentation720pStable
 
 ## 可重复基线
 
-性能改动后建议固定执行：
+从仓库根目录按改动范围选择 benchmark。回放命令使用本地 `amairo` 项目数据。
 
 ```sh
 go test ./internal/tjs -run '^$' -bench . -benchmem -benchtime=500ms -count=3
@@ -290,6 +290,7 @@ go test ./internal/host -run '^$' -bench . -benchmem -benchtime=500ms -count=3
 go test ./internal/assets -run '^$' -bench '^BenchmarkStorageImageExtensionProbe$' -benchmem -benchtime=500ms -count=3
 go test ./internal/assets -run '^$' -bench '^BenchmarkRepeatedRawSegmentRead$' -benchmem -benchtime=500ms -count=3
 
+go build -trimpath -o temp/krkrgo-tool-perf.exe ./cmd/krkrgo-tool
 printf '[{"at_ms":10000,"action":"checkpoint","name":"end","inspect":[]}]' | temp/krkrgo-tool-perf.exe replay \
   --project testdata/amairo \
   --input - \
@@ -372,21 +373,13 @@ measured candidates:
 The focused tests passed for compositor alpha behavior, presentation fallback,
 TJS binary operators, garbage collection, and onPaint queue dispatch.
 
-### Current Darwin/arm64 implementation follow-up
+### Darwin/arm64 follow-up measurements
 
-The latest package-level checks also cover the following paths:
+The [performance report](performance.md#supporting-measurements) records the VM
+run, static-member, property access, and mixed-alpha presentation measurements.
+The repeated-run fixture also reflects pointer-based instruction fetch. Other
+recorded package-level results include:
 
-- `BenchmarkVMRunPhases/repeated-run`: about 107.7 µs/op, 11,440 B/op, and
-  907 allocs/op after direct register operands and pointer-based instruction
-  fetch.
-- `BenchmarkVMStaticMemberAccess`: about 2.31 µs/op, 2,289 B/op, and 12
-  allocs/op for static keys; the dynamic-key form measured about 2.94 µs/op,
-  2,315 B/op, and 15 allocs/op.
-- `BenchmarkVMPropertyAccess`: about 4.47 µs/op, 4,400 B/op, and 31 allocs/op
-  after direct member register access.
-- `BenchmarkUpdatePresentation720pTransparentSinglePixelChange`: about
-  5.4 ms/op with zero reported allocations. The path uses one premultiplication
-  scan for initial and subsequent mixed-alpha frames.
 - `BenchmarkImageDecodeCacheLargeLookup`: about 91 ns/op, 8 B/op, and one
   allocation with 4,096 indexed LRU entries.
 - `BenchmarkCachedSegmentLargeLookup`: about 17.8 ns/op with zero allocations
@@ -406,15 +399,14 @@ The latest package-level checks also cover the following paths:
 These are isolated Darwin/arm64 package benchmarks. They do not establish a
 whole-project replay speedup.
 
-## 当前判断
+## 无头基线结论
 
-1. `amairo` 无头启动和 10 s 回放的墙钟成本很高，启动资源初始化与 CPU frame 处理需要继续细分。
-2. `amairo` 10 s 回放的进程峰值工作集约 1.57 GiB，资源所有权、archive 缓存和 decoded image 生命周期是高优先级测量方向。
-3. `drawLayerTo` remains the main CPU composition hotspot; the focused full-frame fixture moved from 8.195 ms/op to 4.780 ms/op after the transparent-destination fast path.
-4. Opaque dynamic host presentation moved from 2.119 ms/op to 201.8 µs/op for a single-pixel change, with zero allocations. Mixed-alpha frames retain the premultiplication scan.
-5. The focused TJS `VMRunPhases/repeated-run` fixture moved from 277.1 µs/op to 275.3 µs/op. It remains at 940,072 B/op and 2,518 allocs/op.
-6. XP3 cache hit 明显低于关闭缓存路径，存储缓存对重复读取有效。
-7. 无头结果可以作为 CPU、分配、资源和内存方向的主基线；窗口 Present、GPU queue、VSync 和显示延迟需要单独测量。
+1. `amairo` 无头启动和 10 s 回放的主要测量方向是启动资源初始化与 CPU frame 处理，其中 `drawLayerTo` 是 CPU 合成热点。
+2. `amairo` 10 s 回放的进程峰值工作集约 1.57 GiB，资源所有权、archive 缓存和 decoded image 生命周期值得继续测量。
+3. XP3 缓存命中的耗时明显低于关闭缓存后的读取耗时。
+4. 无头结果可用于比较 CPU、分配、资源和内存成本；窗口 Present、GPU queue、VSync 和显示延迟需要单独测量。
+
+[性能报告的包级测量](performance.md#supporting-measurements) 保留透明目标合成、单像素上传和整数指令路径的对比数值。
 
 ### 2× 渲染与 host 上传优化
 
@@ -450,4 +442,4 @@ SIMD 行扫描约比标量行扫描快 3 倍，alpha-over 不透明目标行混�
 
 ### 帧超分后处理
 
-`bilinear`、`bicubic`、`anime4k` 三种帧后处理器的实现、缓存、限制和验证命令集中在 [Frame Upscaling](upscaling.md)。
+`bilinear`、`bicubic`、`anime4k` 三种帧后处理器的实现、缓存、限制和验证命令集中在 [Frame Upscaling](../reference/graphics.md#frame-upscaling)。

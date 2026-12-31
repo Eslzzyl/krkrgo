@@ -46,7 +46,7 @@ GPU 路径可在第一次重复提交时复用已合成的画面。可见视频�
 
 ### 五平台 FFmpeg 硬件解码
 
-前置工作：在 `scripts/build-ffmpeg.sh` 按目标开启后端，检查系统依赖许可清单和打包结果，保留纯软件构建。`internal/media/ffmpeg/loader.go` 以可选能力绑定新接口，检查当前 ABI 的结构布局、回调生命周期和符号可用性。按实际编解码器、profile、像素格式和分辨率探测；保留现有 WMV、MPEG、软件回放及 AlphaMovie 路径。参考 [硬件解码调研](ffmpeg-gpu-acceleration.md) 与 [FFmpeg 示例](https://github.com/FFmpeg/FFmpeg/blob/master/doc/examples/hw_decode.c)。
+前置工作：在 `scripts/build-ffmpeg.sh` 按目标开启后端，检查系统依赖许可清单和打包结果，保留纯软件构建。`internal/media/ffmpeg/loader.go` 以可选能力绑定新接口，检查当前 ABI 的结构布局、回调生命周期和符号可用性。按实际编解码器、profile、像素格式和分辨率探测；保留现有 WMV、MPEG、软件回放及 AlphaMovie 路径。参考 [硬件解码调研](../research/ffmpeg-gpu-acceleration.md) 与 [FFmpeg 示例](https://github.com/FFmpeg/FFmpeg/blob/master/doc/examples/hw_decode.c)。
 
 | 平台 | 首选后端 | 平台验收重点 |
 | --- | --- | --- |
@@ -67,7 +67,7 @@ GPU 路径可在第一次重复提交时复用已合成的画面。可见视频�
 ### 有界解码与流式 I/O
 
 - **后台视频队列**：`VideoOverlay` 锁内的同步 demux、decode 和 `sws_scale` 占用更新及混音等待时间。以每路单一解码所有者、有限帧数和字节数的 PTS 队列替代；seek、重开、关闭时按代次取消，主线程按逻辑时钟发布帧和事件，回放使用同步时钟。慢解码注入下检查混音线程等待、队列上限、旧帧泄漏、丢帧策略和退出后工作线程数量。
-- **按区间读取**：`internal/runtime/video.go` 与 `internal/media/ffmpeg/avio.go` 当前整文件读取并再次复制，受 256 MiB 输入上限约束。为普通文件、URI 和 XP3 提供带长度的可定位读取器；`internal/assets/xp3.go` 对未压缩段按偏移读取，压缩段使用有界缓存，保持跨段及资源过滤语义。验证大于 256 MiB 的视频、随机 seek、短读、末尾、取消和错误传播；固定缓冲容量后，输入缓存峰值应与影片长度无关。参见[远程资源流式传输](remote-asset-streaming.md)。
+- **按区间读取**：`internal/runtime/video.go` 与 `internal/media/ffmpeg/avio.go` 当前整文件读取并再次复制，受 256 MiB 输入上限约束。为普通文件、URI 和 XP3 提供带长度的可定位读取器；`internal/assets/xp3.go` 对未压缩段按偏移读取，压缩段使用有界缓存，保持跨段及资源过滤语义。验证大于 256 MiB 的视频、随机 seek、短读、末尾、取消和错误传播；固定缓冲容量后，输入缓存峰值应与影片长度无关。参见[远程资源流式传输](../research/remote-asset-streaming.md)。
 - **长音频**：在读取器和取消机制就绪后，为 BGM 和长语音增加 PCM 环形缓冲；短音效继续预解码。限制 `internal/runtime/services.go` 并发解码任务，取消已被新播放请求替代的任务。对比 `.sli` 循环点、标签、样本查询、seek、暂停和快速切曲；断言缓冲上限及无旧曲回调。
 
 ### 渲染和缓存
@@ -85,4 +85,4 @@ GPU 路径可在第一次重复提交时复用已合成的画面。可见视频�
 
 - **YUV 上传**：在帧格式和生命周期明确后，将 YUV420P/NV12 打包为纹理平面，由 Kage 转换。覆盖 stride、奇数尺寸、色度位置、BT.601/709、全幅与限幅。1920×1080 的 8 位紧密打包帧，RGBA 约 7.91 MiB，4:2:0 约 2.97 MiB，理论载荷减少 62.5%。验收以实际上传字节、色条误差、转换耗时和功耗为准。
 - **外部纹理**：先验证 Ebitengine 后端能否导入、同步和释放解码资源，再分别评估 D3D 纹理、DMA-BUF、Metal/CoreVideo、AHardwareBuffer 与 Surface。验证跨线程同步、帧复用、设备重建、截图和 CPU 像素访问。保留可读帧路径作为兼容方案。
-- **调度**：桌面 GPU 的 `SyncWithFPS` 会让静态画面随高刷新率执行整轮逻辑。先统计 `tickSnapshot` 分配、`advanceLayerTransitionsDeferred` 扫描和鼠标坐标祖先遍历；再引入活跃过渡集合、按需推导局部坐标、独立显示与逻辑时钟。检查 60/120/144 Hz 的静态唤醒、输入延迟、Timer 顺序、脚本可见坐标、音频连续性和确定性回放。参见[现代动画与渲染架构](modern-animation-rendering.md)。
+- **调度**：桌面 GPU 的 `SyncWithFPS` 会让静态画面随高刷新率执行整轮逻辑。先统计 `tickSnapshot` 分配、`advanceLayerTransitionsDeferred` 扫描和鼠标坐标祖先遍历；再引入活跃过渡集合、按需推导局部坐标、独立显示与逻辑时钟。检查 60/120/144 Hz 的静态唤醒、输入延迟、Timer 顺序、脚本可见坐标、音频连续性和确定性回放。参见[现代动画与渲染架构](../research/modern-animation-rendering.md)。

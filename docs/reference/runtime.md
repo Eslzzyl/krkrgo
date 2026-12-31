@@ -1,65 +1,204 @@
-# Runtime and Native Services Porting Status
+# Runtime reference
 
-## Session and dispatch model
+TJS, KAG, storage, and native runtime services. TJS implementation is in [`internal/tjs`](../../internal/tjs); KAG tokenization is in [`internal/kag`](../../internal/kag); execution/native integration, sessions, and plugin surfaces are in [`internal/runtime`](../../internal/runtime); project resource access and bounded format decoders are in [`internal/assets`](../../internal/assets). The official C++ [`krkrz`](https://github.com/krkrz/krkrz) is the semantic and acceptance target; the workspace migration reference is `reference/krkrz_rs`. Graphics, layer, and text natives are detailed in [Graphics](graphics.md); sound and video in [Audio and video](audio-video.md); hosts, launcher, and platform bridges in [Platform](platform.md).
 
-[`runtime.Session`](../internal/runtime/session.go) owns a TJS VM, runtime `Services`, and a shared execution budget. [`Services`](../internal/runtime/services.go) owns host-independent state and implements the TJS host-call boundary. [`NativeRegistry`](../internal/runtime/native.go) installs operation names and routes calls to services. This permits deterministic/headless use and interactive hosting; it does not create OS UI services by itself.
+The acceptance comparison is C++ TJS/KAG/native behavior, not just matching Rust API spellings. Unsupported bytecode, scenario, native, and format operations return explicit errors instead of silent approximations. The runtime APIs model bounded Go subsets and do not imply full native API parity.
+
+## TJS
+
+### Implementation
+
+[`compiler.go`](../../internal/tjs/compiler.go) provides scanning, parsing, preprocessing, and compilation through `Compile`, `CompileExpression`, and `CompileEval`; eval-operator scripts accept either expressions or statements. [`vm.go`](../../internal/tjs/vm.go) implements `VM`, execution, object/class and native dispatch, and budget-aware execution. Related source includes [`object.go`](../../internal/tjs/object.go), [`dispatch.go`](../../internal/tjs/dispatch.go), [`gc.go`](../../internal/tjs/gc.go), and [`preprocessor.go`](../../internal/tjs/preprocessor.go).
+
+The implemented TJS subset includes functions, closures, rest/spread/forward arguments, exception handling, `with`, loop/switch control flow, octet literals, native/class dispatch, conditional preprocessing, bounded arrays, program validation, and serialization. `NaN` and `Infinity` compile as numeric literals. In a call, `...` forwards all arguments received by the current function, while `*` forwards only its unnamed-rest arguments; array spread remains available as `array*`. `with` member bindings participate in name lookup for declarations and assignments as well as reads; a declaration initializer updates a matching active `with` member before introducing a local, while an uninitialized declaration neither writes nor masks an existing member. It does not represent full TJS2 compatibility.
+
+VM host array helpers `NewArray`, `AppendArray`, and `ClearArray` keep array elements and length visible through both VM dispatch and the legacy object-table dispatcher.
+
+`Dictionary.assign`, `assignStruct`, and `clear` are static methods. Dictionary instances expose a `clear` member only when it is explicitly present, including through legacy dispatch and after loading `saveStruct`; this lets KAG handlers distinguish a missing `clear` tag attribute from a supplied one. The plugin's `saveStruct2` and `toStructString` additions are also static on `Dictionary`, while its `Array` methods remain available on instances.
+
+When a function runs with an `incontextof` receiver, assignments to declared script globals update the existing global member, so subsequent unqualified reads see the assigned value rather than a stale `void` member.
+
+TJS arrays support in-place `sort(orderOrComparator, stable)`: `+`/omitted, `-`, `0`, `9`, `a`, and `z` select normal, reverse, numeric, reverse-numeric, string, and reverse-string order; an object comparator receives `(left, right)` and returns a truthy value when the left item precedes the right. The optional second argument enables stable sorting, and `sort` returns `void`.
+
+Top-level named function and property declarations are available from the start of their script, including when referenced by earlier statements; their original declaration statements remain in place so declaration-time replacement behavior remains intact. Declarations nested in blocks or `with` contexts are not hoisted.
+
+Variables declared in a `for` initializer are local to that loop, including its condition and step expression. A same-named outer variable becomes visible again after the loop.
+
+Script class declarations compile to the existing `Class`, `Function`, and `Property` descriptors. The VM supports empty classes, multiple evaluated base expressions, base-to-derived instance initialization, class-named constructors, inherited method/property lookup, `super` method/property dispatch, native-class initialization through the class dispatch path, rebinding cached native base-constructor calls to the instance under construction, and default parameter expressions in functions and class methods. Top-level class declarations register their class objects with the script before its statements execute, so earlier statements can refer to later declarations. Base expressions and class-context initialization remain deferred until class lookup or construction; resolved bases initialize once against the instance, in base-to-derived order.
+
+An `&object.member` property reference binds before `incontextof`, so `*(&object.member incontextof receiver)` dereferences the descriptor on `receiver`; assigning through the reference invokes its setter on that same object. Unbound references retain the execution context used by the dereference. The right operand of `incontextof` supplies its object as the new `this` receiver, even when that operand already carries a bound context.
+
+Legacy `SETP` writes through VM-owned property descriptors using the bound receiver. `invalidate` runs a script instance's finalizer before clearing its valid state. Legacy reads through the `this` proxy search the context object, including inherited members, before falling back to the global object. Only a missing-member result triggers that fallback; a present member whose value is `void` still shadows a global of the same name, matching the C++ intercode executor.
+
+The Go scanner joins adjacent string literals that use the same quote delimiter, including across whitespace and newlines. Comments and differing delimiters keep literals separate; commas in arrays and call arguments and the ordinary `+` operator remain parser-level syntax.
+
+The TJS preprocessor supports `@if`, `@elif`, `@else`, and `@endif` conditional directives in source before compilation. These are TJS preprocessor directives, not KAG scenario tags.
+
+TJS String values expose `sprintf` using the C++ `TJSFormatString` subset: integer (`diouxX`), real (`fegEG`), and string (`cs`) conversions, flags, fixed or `*` width/precision, and escaped percent signs. `escape` provides the C-style escaping used by script-generated expressions. `split` treats its first argument as a set of UTF-16 delimiter characters and its third, optional argument purges empty fields. String member lookup exposes supported methods only; an unknown property such as `storage` is not manufactured into a method. Formatting and string precision follow UTF-16 code-unit semantics.
+
+TJS `Math` is provided by the runtime native with constants and the implemented standard numeric operations. The package-level xorshift `random` generator and its seeding behavior are described under [Native services](#native-services).
+
+### Runtime preprocessor environment
+
+The official C++ runtime initializes the TJS preprocessor symbol `kirikiriz` to `1`, and the Rust runtime follows the same convention. Go runtime sessions now initialize the same symbol and reuse one preprocessor across `Session.ExecuteStorage` and `Scripts` storage execution, preserving definitions across source units.
+
+### Legacy TJS2 intercode support
+
+Session storage execution supports source TJS and the implemented compiled `TJS2` intercode subset, including `TYPEOF` (in-place conversion to the TJS type name), class-object constants, class-body initialization, deferred superclass getters, member methods, and VM construction. The legacy dispatcher covers every opcode in `tjsInterCodeGen.h`'s `tTJSVMCodes`, including `CCL` (`ContinuousClear`: a start register plus a raw element count cleared to void, with the comparison flag untouched). A `CCL` operand that cannot be executed safely, such as a negative count or a range past the allocated register frame, returns an explicit error naming the opcode and the reference behavior instead of approximating it.
+
+### Gaps
+
+- Registered `Scripts.compileStorage` and `Scripts.dump` operations return unsupported errors: bytecode output and heap dumping are unavailable. Object-valued `Scripts.setCallMissing(object)` is implemented and enables the missing-member protocol for that object.
+- `Scripts.textEncoding` applies to `Scripts` storage execution; `Session.ExecuteStorage` retains its separate automatic-decoding behavior.
+- Class member modifiers such as `static`, `private`, and `protected` remain unsupported by the compiler.
+
+## KAG
+
+### Implementation
+
+[`internal/kag/parser.go`](../../internal/kag/parser.go) parses source into ordered tokens/tags and restorable cursors. Runtime [`KAGParser`](../../internal/runtime/kag_parser.go) exposes parser state; [`kag_execution.go`](../../internal/runtime/kag_execution.go) adds bounded `Step`/`Run` execution and callbacks. The documented subset includes conditions, jump/call/return/end, ignore blocks, macros/parameter macros, `emb`, inline scripts, callbacks, budgets, and state restoration. Physical-line `[iscript]`/`[endscript]` blocks and their `@iscript`/`@endscript` forms preserve source and start-line metadata, run only on active branches through the Session VM's `onScript` callback, and report unterminated blocks at their source location. `KAGParserEx` shares the same implementation.
+
+The native-compatible surface also exposes `clear`, `assign`, and `popMacroArgs`, plus read-only `mp`/`macroParams` snapshots for the active macro frame. A macro-body `*` attribute copies the active frame's arguments into the called tag before explicit attributes override them, and KAG conditional/entity expressions evaluate with both aliases bound to that frame. Assignment copies parser state into the existing target object and keeps the target's VM-bound callbacks. Conductor checkpoints copy each queue that exists on the script object; legacy conductors with only `pendings` remain saveable and restorable.
+
+Line-command tags written as `@tag` are recognized after leading spaces or tabs, as in the tab-indented `@clip`/`@wait` commands in Amairo animation scenarios. Indentation on lines containing only bracket tags is treated as command formatting; indented ordinary text remains text.
+
+A tag-level `cond` attribute is evaluated in the script context before dispatch, removed from the attribute list, and drops the tag when it evaluates false, matching the reference parser. `if`, `elsif`, `else`, `endif`, `ignore`, and `endignore` still reach the conditional state machine so block nesting stays correct.
+
+A lone `*` line is ignored rather than indexed as an empty first label; named labels such as `*first` are still indexed normally.
+
+An empty label passed to `Jump`/`goToLabel` is a no-op, matching C++ KAG behavior. This permits storage-only transitions to load a scenario without attempting to resolve an empty label.
+
+`KAGParser.callLabel` keeps its return frame independently of the active scenario cursor, so callers may load another storage and jump to its target before returning to the original storage. Local label calls suspend active macro expansion frames until the called label returns, then resume the caller's macro at the next token. Nested local and cross-storage calls preserve those suspended frames through `store`, `restore`, and parser assignment.
+
+Macro definition ranges are indexed token-wise, but definitions become visible only when execution reaches them: `macro` registers at its closing `endmacro`, and `pmacro` registers when its tag is reached. Repeated definitions replace earlier entries, matching the reference `TJS_MEMBERENSURE` behavior. This preserves earlier uses of an existing macro while preventing use before a later definition; definitions in inactive conditional branches are not registered. Nested definitions follow the same execution-order rule and skip their bodies. Definitions remain registered across `loadScenario`, `clear`, `store`, and `restore`. Macro argument frames stack in expansion order, so `%name|fallback` substitution sees the innermost frame.
+
+The native `macros` and `paramMacros` properties expose read-only projections of the live definitions. `macros` maps each name to canonical KAG text rendered from the tokenized body; the reference `[macropop]` sentinel is omitted because this executor pops macro frames structurally, and raw quoting or original `@tag` spelling is not retained by the tokenizer. `paramMacros` maps each parameter macro name to the flat `[name, value, ...]` array documented for KAGParserEx, with a leading `&` on entity-valued entries. Both projections return one stable dictionary per parser instance, refresh from the live definitions on every read, and drop entries removed by `erasemacro`/`erasepmacro`. The `macros` property itself is read-only, matching the reference `TJS_DENY_NATIVE_PROP_SETTER`; member writes to a projection dictionary are not consulted by the executor and are discarded on the next read.
+
+Read-only `curLineStr` reports the last physical source line read, starting with the first line on load; labels and jumps leave it unchanged until the next line is read. Parsed scenarios carry optional source lines, checkpoints persist the current-line index, and new cross-scenario frames serialize their source lines. Legacy checkpoints remain loadable, but old local checkpoints omitted the current-line index, so it is inferred best-effort from the cursor; old cross-scenario frames omitted source lines and cannot recover exact physical text.
+
+The KAG macro argument handling, structural line breaks and comments, and pointer-to-script interaction chain exercised by the lovelyday and CAWorks fixture replays are recorded in [Testing](../development/testing.md). That is tested behavior for the exercised paths, not blanket support for all KAG macros, tags, or input semantics.
+
+### Gaps
+
+- `macros` projection values are canonical renderings of tokenized bodies rather than the reference's recorded source text, so exact quoting, `[macropop]`, and `@tag` spelling cannot be round-tripped. Projection dictionaries are read-only views: member writes are not used as macro definitions.
+- Broader C++ KAG tag behavior remains unimplemented; parser support does not imply full runtime tag execution.
+
+## Storage
+
+[`internal/assets`](../../internal/assets) owns project resource access and bounded format decoders. Storage comes in three distinct layers: a local project backend over the OS filesystem, a URI-backed content adapter for platform storage providers, and the C++ storage media schemes (`file://.`, `lzfs://`, `var://`) that name resources over the active backend. Together they are a bounded migration surface, not the full C++ media/storage backend ecosystem.
+
+### Local project backend
+
+[`storage.go`](../../internal/assets/storage.go) resolves loose project files and explicitly mounted XP3 archives. Names are normalized against the project; search paths are project-relative. Later search paths take precedence, while loose files take precedence over mounted archive entries.
+
+For a project opened from its root with `data/startup.tjs`, runtime storage keeps the project root as its base (and therefore as `System.exePath`) while adding `data/` as a lower-priority search path. XP3 archives found in `data/` are mounted alongside root archives; resources can be addressed by archive basename or project-relative archive path, including executable-relative names such as `System.exePath + "data/image00.xp3>"`. The default save directory remains `<project root>/savedata`; opening `data/` itself still treats that directory as the project root.
+
+### URI-backed content storage
+
+[`content_storage.go`](../../internal/assets/content_storage.go) opens a read-only storage over a platform URI tree instead of an OS path. `OpenContentStorage(project, backend, limits)` builds a `Storage` over a `ContentBackend` (`Open` returning a random-access `ContentFile`, `ReadDir`, `Stat` returning `ContentEntry` metadata); the backend owns URI resolution, the engine keeps only indexes and caches, and root-level `.xp3` archives are auto-discovered and mounted exactly as in the local backend. `OpenContentProject` opens a URI-backed project and mounts its `data/` directory (adding it as a search path) when `startup.tjs` is stored there. Provider-backed directory indexes are kept in the Go storage layer because platform directory queries (Android SAF) are substantially more expensive than local `os.ReadDir` calls and startup resolves the same directories many times.
+
+The mobile bridge in [`mobile/krkrgo/bridge.go`](../../mobile/krkrgo/bridge.go) drives this adapter: the mobile launcher implements `ContentURIReader`, giving the Go runtime random access to a persisted project tree (open/size/read/close handles, list, stat, mkdir, write, delete). `openContentGame` opens the content project through `assets.OpenContentProject`, creates the `savedata` directory through the reader, and builds the session with a content-backed save backend so saves stay inside the URI tree. The Go runtime itself never touches an OS path in this mode.
+
+### C++ storage media schemes
+
+Media schemes are name adapters layered over the active backend, distinct from both backends above. Local `file` media with domain `.` and the linked `lzfs.dll` media are available; linking `varfile.dll` activates the `var://./...` subset (see [Native services](#native-services)). Other media schemes return `assets.ErrUnsupportedStorageMedia`; non-current file domains and other C++ media backends are not implemented.
+
+LZFS reads unwrap `lzfs://` names into project/save storage, preserve ordinary file contents, and decode valid LZ4 frames with the configured file-size limit; malformed frame headers pass through as ordinary content, and frame decode failures return `assets.ErrLZFSDecompress`. Existence checks delegate to the wrapped storage, list requests return an empty array, and local-name requests return an empty string. Full and placed paths retain the LZFS URI, and the implementation exposes no TJS global of its own. The LZFS behavior follows the [public Kirikiroid2 reconstruction](https://github.com/fenghengzhi/kirikiroid2-web/blob/web/cpp/plugins/lzfs.cpp).
+
+### XP3 archives and protected entries
+
+[`xp3.go`](../../internal/assets/xp3.go) supports ordinary XP3 archives and an XP3 archive embedded in an MZ executable. `findArchiveOffset` scans 16-byte boundaries within a configured bound; archive-relative index/segment offsets are translated through `Archive.baseOffset` when read. Segment data is bounded/cached. Cache clearing drops mounted XP3 segment data; there is no separate process-global archive-object cache.
+
+Root-level files with a `.xp3` extension are auto-discovered; files without an XP3 signature are ignored, while malformed XP3 archives still fail to mount. `Storages.addArchive(path)` dynamically mounts a local XP3 archive addressed relative to the project (or by a normalized local `file://.` path). It adds the archive after current mounts, so its entries take precedence over earlier archive entries; malformed, missing, or non-local archive paths fail rather than being ignored.
+
+Protected XP3 entries run the installed `Storages.setXP3ArchiveExtractionFilter` callback after decompression and before Adler-32 verification. The callback receives `(fileHash, offset, buffer, size, fileName, context)` and mutates the extracted buffer in place; its mutable Octet buffer must be transformed into checksum-valid plaintext. Callback errors and checksum mismatches abort the read. Passing `void` clears the callback. A root-level loose `xp3filter.tjs` is executed before `startup.tjs`, matching the C++ runtime's filter registration order, so it can register the callback before protected resources are read.
+
+These project-relative and executable-relative XP3 names are the resource paths used by the headless project runtime as well as ordinary storage reads; `Layer.loadImages` and media consumers resolve through the same mounted storage rather than requiring extracted loose-file copies.
+
+### Storage natives
+
+Runtime storage reads accept `file://.` paths under the active project or configured save directory. Absolute local paths are resolved through existing ancestors before component-aware containment checks, accepting symlink aliases of approved roots while rejecting outside targets. Writes through absolute project paths are redirected into the save overlay; relative storage names remain rooted in the save overlay before project lookup. [`storages_native.go`](../../internal/runtime/storages_native.go) exposes path helpers, project-storage queries, auto paths, and archive-cache clearing. `Storages.getLocalName` maps local file-media names to OS paths and rejects archive members, which have no single local path. `Storages.isExistentStorage` checks the save overlay before project storage; `TextStream` reads/writes resolve local `file://.` URIs under the configured save directory or project, with writes confined to the save overlay.
+
+`Storages.fstat(path)` is implemented for the active project storage and returns a dictionary containing the resource `size`. It works for loose files and entries resolved from mounted XP3 archives; unavailable storage and missing-resource errors are not converted into fabricated metadata. This is a bounded file-size query, not the full `fstat.dll` mutation or directory API.
+
+`Storages.dirlist(dir)` and `Storages.dirlistEx(dir)` implement the read-only directory enumeration of `fstat.dll` for the active project storage. Both require the name to end with a directory separator (`/`, or a native `\`), resolve it with the storage's case-insensitive component lookup and symlink containment, and return the direct children of that directory without recursing, sorted by name for deterministic replays: `dirlist` yields an array of entry names in their on-disk spelling, and `dirlistEx` yields an array of dictionaries with `name`, `size` (0 for directories), `attrib`, `mtime`, `atime`, and `ctime`. `attrib` carries POSIX permission bits plus the `S_IFDIR` (0x4000) and `S_IFREG` (0x8000) file-type bits, so scripts can test it for directory status as the plugin manual instructs; the timestamps are Unix seconds, using the file metadata's access/creation times on Windows and falling back to the modification time elsewhere. Names that leave the project (`..`, absolute paths), name a regular file, or address an archive directory are rejected, and the listing never enumerates XP3 archive contents.
+
+Underneath, `Storage.ReadDirNames` and `Storage.ReadDirEntries` enumerate the direct children of a project-local directory. Both resolve the directory through the same case-insensitive component cache as ordinary lookups and recheck every component against the canonical project root, so `..`, absolute paths, escaping symlinks, and archive-qualified names are rejected. Entries keep their on-disk spelling, are not case-folded, and are not recursed into; metadata entries report the link itself for symbolic links and are omitted when their metadata cannot be read. Archive directories have no local directory to enumerate and are not listed this way.
+
+`TextStream.write(path, text, mode?)` honors the optional `oN` offset parsed from the mode string. A write at an offset replaces bytes from that position while preserving the preceding prefix; an offset at the current end appends, and gaps are zero-filled. File-path writes remain confined to the save overlay. Offset/mode behavior (including `Dictionary.saveStruct` with `"zo10"` followed by `Scripts.evalStorage(..., "o10")`) is exercised by the focused tests recorded in [Testing](../development/testing.md).
+
+### Storage gaps
+
+- Dynamic current-domain/path state and platform-specific drive/UNC mapping are unavailable.
+- `getFullPath` and successful `getPlacedPath` use normalized `file://.` names, not OS filesystem paths; LZFS paths retain their `lzfs://` spelling. Absolute project paths round-trip through storage resolution, including the case-normalized spelling returned by `getFullPath`; they are converted back to project-relative virtual names only when contained by the active project, with symlink containment enforced during lookup. Internal resource reads continue through secured filesystem/archive resolution.
+- `psd://` storage media remains deferred (see the `psd.dll` entry under [Native services](#native-services)).
+
+### Resource and text formats
+
+The README and sources record PSB v2/v3 structured values/resources, SLI legacy/v2 loop metadata (labels, conditions, and link selection), and AMV container/alpha-packet handling. `ParsePSBWithSeed` decrypts the E-mote v2 metadata region from `offsetEncrypt` through `offsetChunkOffsets` when the seed is positive, matching `PSBFile::loadFromStream`; equal `offsetEncrypt` and `offsetNames` values still require decryption. See [`psb.go`](../../internal/assets/psb.go), [`sli.go`](../../internal/assets/sli.go), and [`amv.go`](../../internal/assets/amv.go).
+
+[`text.go`](../../internal/assets/text.go) decodes Kirikiri text streams, including UTF-16 representations and BOM-less UTF-8, Shift_JIS, and GBK sources. For non-UTF-8 input, the compatibility decoder compares strict Shift_JIS and GBK candidates using script-text character plausibility; malformed input is rejected rather than silently replaced. Until `Scripts.textEncoding` is explicitly assigned, `Scripts.execStorage` and `evalStorage` use this decoder; explicit UTF-8, Shift_JIS, and GBK settings select strict source decoders. TJS storage text decoding has a related encoding-aware path in [`scripts_native.go`](../../internal/runtime/scripts_native.go).
+
+### Image and audio data
+
+- [`media.go`](../../internal/assets/media.go) uses standard GIF/JPEG/PNG decoders and provides bounded BMP/TLG image paths through [`media_indexed.go`](../../internal/assets/media_indexed.go) and [`tlg.go`](../../internal/assets/tlg.go). TLG5 is supported; TLG6 is limited to 1, 3, or 4 channels, zero flags, Golomb entropy coding, and generic 8×8 filters. Other TLG6 modes are unsupported.
+- WAVE, Ogg/Vorbis, ASF/WMA, and MPEG decoding are provided by the FFmpeg sidecar; AlphaMovie (`AJPM`) video remains in [`amv.go`](../../internal/assets/amv.go). Decode pipeline, realtime stream/mixer behavior, and device output are described in [Audio and video](audio-video.md), including the omitted C++ `WaveIntf` metadata (speaker mask, total sample/time fields, seekability).
+
+File storage, PSB/SLI/AMV handling, text conversion, and decoders are bounded migration components, not substitutes for all C++ plugins, codecs, media schemes, or platform path behavior. Unsupported formats/modes return typed errors.
+
+## Native services
+
+### Session and dispatch model
+
+[`runtime.Session`](../../internal/runtime/session.go) owns a TJS VM, runtime `Services`, and a shared execution budget. [`Services`](../../internal/runtime/services.go) owns host-independent state and implements the TJS host-call boundary. [`NativeRegistry`](../../internal/runtime/native.go) installs operation names and routes calls to services. This permits deterministic/headless use and interactive hosting; it does not create OS UI services by itself.
 
 The compiled TJS2 bridge mirrors VM globals onto the shared global object before each legacy execution. Script-visible writes to that object also update `VM.Globals`, so script-assigned replacements of registered native globals remain authoritative across later compiled-script loads, while subsequent VM-global updates are mirrored back.
 
 Native methods are bounded surfaces aligned with selected C++ behavior. Registration is in `session.go`/`native.go`; current behavior is summarized by domain below.
 
-## Date
+### Date and Math
 
 `Session` registers the TJS `Date` class using the existing `tjs.Date` calendar and parser implementation. The bounded bridge provides constructor initialization, date getters and setters, `getTime`/`setTime`, instance `parse`, and static `getTimezoneOffset`; stored timestamps retain the Go implementation's millisecond precision.
 
 The TJS `Math` namespace exposes constants and the implemented numeric operations through the runtime native. `Math.random` uses the TJS xorshift generator (initialized with a fixed seed and explicitly seedable); its generator is package-level rather than session-local.
 
-## Time and storage compatibility
+### Virtual clock
 
 Headless sessions advance a virtual clock as replay time moves forward; script waits are fulfilled by advancing that clock rather than sleeping for wall-clock time. The replay step defaults to 16 ms, with action timestamps and checkpoints evaluated against the same session timeline.
 
-`Storages.fstat(path)` is implemented for the active project storage and returns a dictionary containing the resource `size`. It works for loose files and entries resolved from mounted XP3 archives; unavailable storage and missing-resource errors are not converted into fabricated metadata. This is a bounded file-size query, not the full `fstat.dll` mutation or directory API.
+### System, clipboard, and scripts natives
 
-`Storages.setXP3ArchiveExtractionFilter(callback)` installs the project's XP3 protected-entry callback; passing `void` clears it. A loose root-level `xp3filter.tjs` is executed before `startup.tjs`, so it can register the callback before protected resources are read. The callback receives `(fileHash, offset, buffer, size, fileName, context)` after decompression and before the entry checksum; its mutable Octet buffer must be transformed into checksum-valid plaintext. Callback errors and checksum mismatches fail the resource read.
-
-`Storages.dirlist(dir)` and `Storages.dirlistEx(dir)` implement the read-only directory enumeration of `fstat.dll` for the active project storage. Both require the name to end with a directory separator (`/`, or a native `\`), resolve it with the storage's case-insensitive component lookup and symlink containment, and return the direct children of that directory without recursing, sorted by name for deterministic replays: `dirlist` yields an array of entry names in their on-disk spelling, and `dirlistEx` yields an array of dictionaries with `name`, `size` (0 for directories), `attrib`, `mtime`, `atime`, and `ctime`. `attrib` carries POSIX permission bits plus the `S_IFDIR` (0x4000) and `S_IFREG` (0x8000) file-type bits, so scripts can test it for directory status as the plugin manual instructs; the timestamps are Unix seconds, using the file metadata's access/creation times on Windows and falling back to the modification time elsewhere. Names that leave the project (`..`, absolute paths), name a regular file, or address an archive directory are rejected, and the listing never enumerates XP3 archive contents. Focused behavior tests cover name listing, metadata fields, case-insensitive resolution, and rejection of invalid directory names.
-
-`TextStream.write(path, text, mode?)` honors the optional `oN` offset parsed from the mode string. A write at an offset replaces bytes from that position while preserving the preceding prefix; an offset at the current end appends, and gaps are zero-filled. File-path writes remain confined to the save overlay. Focused behavior tests cover `"o4"` replacement, `"o15"` append, and `Dictionary.saveStruct` with `"zo10"` followed by `Scripts.evalStorage(..., "o10")` reading the serialized value at that offset.
-
-
-## System, storage, clipboard, and scripts
-
-- [`system_native.go`](../internal/runtime/system_native.go) implements selected `System` values and operations: version/platform/width values, event/window flags, UUID generation, callbacks, cache/compaction/message operations, key state, and explicit termination requests. `System.getKeyState(key, current=true)` reads held keys/buttons from headless input events; `current=false` reads and consumes the recent-down state. A query in either mode clears that key's recent-down latch, and without input events both modes return `0`. `System.getArgument` uses exact key lookup; `System.setArgument` stringifies and stores values, with `void` stored as the empty string. `System.touchImages` resolves extensionless graphic names using the same registered-extension order and save-overlay lookup as `Layer.loadImages`. Window/display-related operations also use [`window_native.go`](../internal/runtime/window_native.go).
+- [`system_native.go`](../../internal/runtime/system_native.go) implements selected `System` values and operations: version/platform/width values, event/window flags, UUID generation, callbacks, cache/compaction/message operations, key state, and explicit termination requests. `System.getKeyState(key, current=true)` reads held keys/buttons from headless input events; `current=false` reads and consumes the recent-down state. A query in either mode clears that key's recent-down latch, and without input events both modes return `0`. `System.getArgument` uses exact key lookup; `System.setArgument` stringifies and stores values, with `void` stored as the empty string. `System.touchImages` resolves extensionless graphic names using the same registered-extension order and save-overlay lookup as `Layer.loadImages`. Window/display-related operations also use [`window_native.go`](../../internal/runtime/window_native.go).
 - `System.getCursorPos()` returns a dictionary with desktop coordinates (`x`, `y`) maintained from the latest runtime pointer event. `System.setCursorPos(x, y)` validates signed 32-bit coordinates, updates deterministic/headless state, and delegates interactive cursor movement to the host device. This follows the C++ host's desktop coordinate contract used by `Window.getClientRect()` and the reference Layer cursor path; unsupported host backends return `ErrUnsupportedDevice`.
-- [`storages_native.go`](../internal/runtime/storages_native.go) exposes path helpers, project-storage queries, auto paths, and archive-cache clearing. `Storages.getLocalName` maps local file-media names to OS paths and rejects archive members, which have no single local path. `Storages.isExistentStorage` checks the save overlay before project storage; `TextStream` reads/writes resolve local `file://.` URIs under the configured save directory or project, with writes confined to the save overlay. File-media limits are in [Assets, storage, and media](assets-storage-media.md).
-- [`clipboard_native.go`](../internal/runtime/clipboard_native.go) supplies a static, text-only `Clipboard.asText`/`hasFormat(1)` path through `atotto/clipboard`. Linux helper requirements are in [Host and platform](host-platform.md).
-- [`scripts_native.go`](../internal/runtime/scripts_native.go) implements the supported source execution/evaluation, text-encoding, VM trace, and class-name surface. See [TJS and KAG](tjs-kag.md) for specific language/runtime gaps.
+- [`clipboard_native.go`](../../internal/runtime/clipboard_native.go) supplies a static, text-only `Clipboard.asText`/`hasFormat(1)` path through `atotto/clipboard`. Linux helper requirements are in [Platform](platform.md).
+- [`scripts_native.go`](../../internal/runtime/scripts_native.go) implements the supported source execution/evaluation, text-encoding, VM trace, and class-name surface. See [TJS](#tjs) for specific language/runtime gaps.
 
-## Window focus
+### Window focus
 
 `Window.focusedLayer` returns the original `Layer` object when a layer has focus, or `null` when none does. Assigning a `Layer` requests focus through the same layer focus transition used by `Layer.focus()`; assigning `null` (or `void`) clears focus. Invalid non-Layer objects are rejected. Focus changes continue to update the `Layer.focused` state and deliver the layer focus/blur callbacks.
+
 `Window.primaryLayer` returns the native `Layer` object registered as that window's primary layer and reports an error when the window has no primary layer.
+
 `Window.getWindowRect()`, `getClientRect()`, and `getNormalRect()` return dictionaries with `x`, `y`, `w`, and `h`. `Window.drawDevice` retains the script-facing object value; headless sessions default it to `null`. The `drawdeviceD3D` plugin classes are available on request as CPU-backed image/layer composition (see below), but linking the plugin does not replace the window's draw device or enable KAG's Direct3D mode.
 
 `Window.close()` dispatches the owning script object's `onCloseQuery(true)` before closing a non-modal window. The native `Window.onCloseQuery(allow)` callback controls that close: `false` cancels the in-progress close, while a later asynchronous `true` callback completes it. Windows without a script handler retain direct-close behavior. Modal-window close bypasses the non-modal query and cancels/closes the modal state, matching the reference close semantics.
 
-## Timer and event natives
+### Timer and event natives
 
-[`timer_native.go`](../internal/runtime/timer_native.go) wraps runtime timers with `ActionOwner`/optional `ActionName`, fixed-point millisecond intervals, enabled/capacity/mode properties, and deferred callback delivery. The bridge covers bounded `normal`, `exclusive`, and `idle` modes; other C++ action-dispatch extensions are not implemented.
+[`timer_native.go`](../../internal/runtime/timer_native.go) wraps runtime timers with `ActionOwner`/optional `ActionName`, fixed-point millisecond intervals, enabled/capacity/mode properties, and deferred callback delivery. The bridge covers bounded `normal`, `exclusive`, and `idle` modes; other C++ action-dispatch extensions are not implemented.
 
-[`rect_native.go`](../internal/runtime/rect_native.go) implements four-edge `Rect` operations/properties. `Rect.nativeArray` returns a fresh safe TJS array rather than a C++ raw native pointer. [`async_trigger_native.go`](../internal/runtime/async_trigger_native.go) uses the runtime event queue for cached/coalesced delivery and bounded event priorities.
-An empty `ActionName` calls `ActionOwner` itself; a non-empty name calls that owner member. Both forms receive one event dictionary with `type` set to `"onFire"` and `target` set to the trigger.
+[`rect_native.go`](../../internal/runtime/rect_native.go) implements four-edge `Rect` operations/properties. `Rect.nativeArray` returns a fresh safe TJS array rather than a C++ raw native pointer. [`async_trigger_native.go`](../../internal/runtime/async_trigger_native.go) uses the runtime event queue for cached/coalesced delivery and bounded event priorities. An empty `ActionName` calls `ActionOwner` itself; a non-empty name calls that owner member. Both forms receive one event dictionary with `type` set to `"onFire"` and `target` set to the trigger.
 
-## Built-in plugin links
+### Built-in plugin links
 
 `Plugins.link` records plugin paths using slash-normalized, case-insensitive keys; `.tpm` and `.dll` names share a key, and `KAGParserEx` resolves to the built-in `KAGParser` module. Linking either `menu.dll` or `windowEx.dll` installs the shared headless `MenuItem` surface; the latter also exposes the WindowEx bitmap constants without loading external libraries. `KAGParser` and WindowEx-compatible `Window` methods are already registered by the session, so their built-in plugin links preserve the compatibility surface. The portable Window surface includes Win32 notification name/number lookup, non-client hit-test constants, extended event/hook state, geometry, and a retained `exSystemMenu` description. `Window.bringToFront()` and `Pad.bringToFront()` are accepted as host-neutral no-ops; icon, overlay, `bringTo`/`sendToBack`, menu-focus, and non-client hit-test functionality are explicitly unsupported.
 
-Linking `lzfs.dll` activates the `lzfs://` storage media from the [public Kirikiroid2 reconstruction](https://github.com/fenghengzhi/kirikiroid2-web/blob/web/cpp/plugins/lzfs.cpp). Reads use the wrapped project/save resource, preserve ordinary file contents, and decode LZ4 frames; existence checks delegate to the wrapped storage, list requests return an empty array, and local-name requests return an empty string. Full and placed paths retain the LZFS URI. The implementation exposes no TJS global of its own.
+Linking `lzfs.dll` activates the `lzfs://` storage media described under [Storage](#storage); the implementation exposes no TJS global of its own.
 
 `DrawDeviceD2D.dll` is accepted as a link-only module. Its bundled `main/ddd2d.tjs` installs a D2D draw-device factory when the `DrawDeviceD2D` global class exists; the Go runtime leaves that class undefined and continues with its current host drawing device.
 
-
 `extrans.dll` remains a link-only capability because its transition providers are outside the current runtime surface. `extNagano.dll` is also link-only at the plugin layer, while its `spin` provider is implemented by `Layer.beginTransition` with `time`, `type1`, `type2`, and `accel` options; `crossfade` and `universal` remain available as built-in providers.
+
 `ScriptsEx.dll` is recognized as a built-in compatibility link and is recorded idempotently using the same normalized key. The session exposes the generic `Scripts` helpers (`getObjectKeys`, `getObjectCount`, `getMD5HashString`, `equalStruct`, `equalStructNumericLoose`, `foreach`, `clone`, `getObjectContext`, and `isNullContext`), the upstream property-flag constants, and the bounded property/storage surface: `propGet`, `propSet`, `safeEvalStorage`, and `rehash`. Accepting the link records compatibility; the methods are registered on every session because the runtime implements them in Go rather than loading the DLL.
 
 Two further link-only names are accepted because the runtime already provides the capability the module supplies, and the reference modules register no TJS surface of their own:
@@ -73,7 +212,6 @@ Other Windows-only module names remain unavailable when the runtime lacks a port
 - `krkrsteam.dll` and `steamdrawdevice.dll` (Steamworks integration and draw device): only compiled in the portable reference when the Steam SDK is enabled (`cpp/plugins/CMakeLists.txt:23`).
 - `k2compat.dll` (KAG's krkrz-only window/console compatibility plugin) and `kagexopt.dll`: absent from both reference plugin inventories, and no runtime facility supplies their exports.
 
-
 The small compatibility links `getabout.dll`, `win32dialog.dll`, and `fftgraph.dll` use the same case-insensitive `.dll`/`.tpm` path normalization:
 
 `getabout.dll` exposes `System.getAboutString()` (`cpp/plugins/getabout.cpp:4-5`). This method is registered when each Session is initialized and is callable before or after the plugin link; linking records plugin compatibility rather than dynamically adding the method. It returns the existing Go version-information value because the runtime has no executable about-resource/important-log input; it does not synthesize resource text. The reference `TVPGetAboutString` formats version-resource content and appends important logs (`msg/MsgIntf.cpp:162-175`; resource reader `win32/MsgImpl.cpp:45+`).
@@ -82,13 +220,13 @@ The small compatibility links `getabout.dll`, `win32dialog.dll`, and `fftgraph.d
 
 `fftgraph.dll` installs the global `drawFFTGraph()` (`cpp/plugins/fftgraph.cpp:5-7`). The C++ function is an empty no-op, but the Go runtime has no FFT renderer contract, so invoking it returns an explicit unsupported-device error rather than implying that a graph was drawn.
 
-## Portable Pad compatibility
+### Portable Pad compatibility
 
 Each runtime session registers a host-neutral `Pad` native class. The compatibility surface retains text, title, style, visibility, and geometry properties per instance, and implements `clear`, `print`, `setPos`, `setSize`, `show`, `hide`, and `registerExEvent` for scripts such as `LogWindowPad` and `ShowDebugHelp`. It does not create an operating-system text editor or claim that content was painted; `print` is accepted as a rendering request while script-visible state remains available. This permits portable scripts to construct and manage log/help pads without relying on the Windows UI.
 
-Reference comparison: krkr2's `cpp/core/utils/PadIntf.cpp` defines the baseline native class/property surface, with `cpp/core/impl/PadImpl.*` supplying its platform-specific implementation; the inspected krkrz tree exposes gamepad input rather than this script class, and krkrz_rs's Win32Dialog registry is separate. The game's `system/logwindow.tjs` subclasses `Pad` and relies on text, status, styling, geometry, clearing, and print/update operations; `sysscn/debugutil.tjs` also constructs `Pad` directly and sets visibility/text/geometry. `win32dialog.dll` is a separate optional `WIN32Dialog` plugin linked by `initialize.tjs`, not the implementation of Pad.
+Reference comparison: krkr2's `cpp/core/utils/PadIntf.cpp` defines the baseline native class/property surface, with `cpp/core/impl/PadImpl.*` supplying its platform-specific implementation; the inspected krkrz tree exposes gamepad input rather than this script class, and `reference/krkrz_rs`'s Win32Dialog registry is separate. The game's `system/logwindow.tjs` subclasses `Pad` and relies on text, status, styling, geometry, clearing, and print/update operations; `sysscn/debugutil.tjs` also constructs `Pad` directly and sets visibility/text/geometry. `win32dialog.dll` is a separate optional `WIN32Dialog` plugin linked by `initialize.tjs`, not the implementation of Pad.
 
-## Graphics and media plugin compatibility
+### Graphics and media plugin compatibility
 
 The krkr2 C++ plugin sources expose substantially larger APIs than the Go host currently implements. The Go runtime has a bounded PSD parser and no GDI+/Anti-Grain `layerExDraw` renderer. It provides general-purpose PNG/JPEG/BMP image loading/saving, Layer image operations, XP3 archive reading, a PSB object-tree parser, a headless `VideoOverlay` path, and a bounded `layerExMovie` bridge that routes movie frames through per-Layer `VideoOverlay` state.
 
@@ -111,13 +249,14 @@ The krkr2 C++ plugin sources expose substantially larger APIs than the Go host c
   `emoteplayer.dll` also registers two module-scope classes. `D3DEmoteModule` shares one `inline static` store per runtime across instances and class-level access: `maskMode` (default 1), `maskRegionClipping`, `mipMapEnabled`, `alphaOp`, `protectTranslucentTextureColor`, `pixelateDivision` (default 1), the `TimelinePlayFlagParallel`/`Sequential` constants, and the logging stub `setMaxTextureSize` (`D3DEmoteModule.h:20-48`). `D3DEmotePlayer` mirrors the `Motion.EmotePlayer` surface through the same dispatcher minus `getMainTimelineLabelList` (`main.cpp:589-687`), and the runtime-scope `Player` class is the same class object as `Motion.Player` (`main.cpp:505-527`). `Player.preview` keeps only nodes carrying an `emoteEdit.priorDraw` flag and skips child-motion and particle expansion (`PlayerRenderItems.cpp:507-511,558-560`); the port reads that flag directly because it does not model the reference's `forceVisible` gate; `processedMeshVerticesNum` accumulates the control points plus origin each mesh-enabled ancestor maps (`PlayerUpdateGeometry.cpp:518-523`); `random()` draws from the player's `new Math.RandomGenerator()` object, which particle and child players share (`PlayerCore.cpp:201-207,1318-1333`); and a pending `stealthMotion` is consumed by the next motion load, recording `stealthChara` (`PlayerMotionLoad.cpp:135-140`).
 - `addFont.dll` adds `System.addFont` only when linked (`cpp/plugins/addFont.cpp`; the bundled DLL identifies `AddFontResourceExW`/`AddFontMemResourceEx`). The method reads OpenType font data from storage, registers its family/faces in the session's `FontBook`, and returns the number of registered faces; they become available to `Font.getList` and normal font selection. This is runtime-local registration, not host OS font installation; the optional `private` argument does not change that scope.
 - `fstat.dll` adds `Storages` file/directory metadata and mutation helpers (`cpp/plugins/fstat/main.cpp`). Go implements `fstat`, `getTime`/`setTime`, last-modified timestamps, `exportFile`, `deleteFile`, `truncateFile`, `moveFile`, `dirtree`, directory creation/removal, attribute get/set/reset, `isExistentDirectory`, `copyFile`/`copyFileNoNormalize`, `isExistentStorageNoSearchNoNormalize`, `getDisplayName`, `searchPath`, and `clearStorageCaches`. Mutations use the save overlay; packaged files and archive members are read-only. `changeDirectory` and `selectDirectory` report `ErrUnsupportedDevice`; hidden/system/temporary attributes are unsupported; read-only is the portable persisted bit. `getMD5HashString` and the `currentPath` property remain unavailable. `xp3filter.dll` is an archive-filter plugin (`cpp/plugins/xp3filter.cpp`) with repacking/filter-script behavior and is not installed by linking the name. The Go XP3 archive reader remains available through normal storage access.
-- `wutcwf.dll` decodes TCWF0 ADPCM sources (`cpp/plugins/wutcwf.cpp`). `WaveSoundBuffer.OpenBytes` detects the `TCWF0\x1a` signature and decodes in-process before the FFmpeg path; mono/stereo, block peak correction, and source-rate transport are covered. Channels above two, rates above 768000, and a missing declared block are explicit errors; TCWF carries no loop metadata.
+- `wutcwf.dll` decodes TCWF0 ADPCM sources (`cpp/plugins/wutcwf.cpp`). `WaveSoundBuffer.OpenBytes` detects the `TCWF0\x1a` signature and decodes in-process before the FFmpeg path (decoder detail in [Audio and video](audio-video.md)). Channels above two, rates above 768000, and a missing declared block are explicit errors.
 
 Unimplemented plugin calls continue through the normal unsupported-native path unless a method is explicitly routed to a device limitation, as with unsupported `layerExDraw` operations. Plugin-name tracking is not a promise that every listed plugin API is available.
 
-## Script and data plugin compatibility
+### Script and data plugin compatibility
 
 The built-in `Scripts` class includes the pure-Go `ScriptsEx` helpers `getObjectKeys`, `getObjectCount`, `getMD5HashString`, `equalStruct`, and `equalStructNumericLoose`. Object keys are returned in deterministic UTF-16 order; structural equality recursively compares arrays and dictionaries, and the numeric-loose variant also equates integer and real numeric values. `getMD5HashString` accepts an Octet and returns lowercase hexadecimal MD5. The core VM serialization registration provides `saveStruct`/`saveStruct2` and `toStructString` for arrays and dictionaries, with the existing `Array.save`/`load` binary serialization surface kept separate. `TextRenderBase` is a built-in TJS native backed by Go text-render state, not an external DLL.
+
 `Scripts.foreach(object, callback, extra...)` invokes callbacks with each key and value, followed by the explicitly supplied `extra` arguments. It does not implicitly pass the traversed object to the callback.
 
 `Scripts.propGet(object, name, flags?)` and `Scripts.propSet(object, name, value, flags?)` dispatch through the VM's own member resolver with the C++ defaults: `propGet` defaults to `pfMemberMustExist`, `propSet` to `pfMemberEnsure`. `pfMemberEnsure` reads create a `void` member when one is missing; `pfIgnoreProp` reads return the raw property descriptor and writes replace it; `pfHiddenMember` and `pfStaticMember` record the corresponding member flags, so hidden members are omitted from `getObjectKeys` and from a `foreach` callback whose flag word is exactly `pfHiddenMember` (the reference callback tests equality rather than the bit), while they still count in `getObjectCount`; static class members are not inherited by instances. Missing members follow the reference split: custom objects and classes report `TJS member not found`, while a dictionary read without `pfMemberMustExist` and an out-of-range or negative-out-of-range array read yield `void`. Array keys use the reference array rule (integer and numeric-string keys, negative indexes counted from the end, `PropSetByNum` growth). A property without the required getter or setter reports `TJS access denied`. As in the C++ callback, `propGet` rejects a discarded result for plain data members but permits it after running a getter; dictionaries' optional missing read may also be discarded.
@@ -131,13 +270,12 @@ Two member-model differences remain. C++ copies non-static class members into ea
 Linking `csvParser.dll` activates `CSVParser` (`cpp/plugins/csvParser.cpp`) with `init`, `initStorage`, `getNextLine`, `parse`, `parseStorage`, and read-only `currentLineNumber`. It returns TJS arrays, combines quoted physical lines using the configured newline string, supports doubled quotes and custom single-rune separators, and invokes a script-visible `doLine(fields, recordNumber)` callback on the target for parse calls; inherited callbacks are resolved through the VM's member lookup. A missing callback skips callback iteration, while member lookup errors are reported. Storage input follows the runtime text decoder unless the UTF-8 flag is set, in which case bytes are interpreted as UTF-8. The Go CSV reader accepts malformed quote syntax with `LazyQuotes`; the C++ parser has its own permissive recovery rules, so malformed-input edge cases are not promised byte-for-byte identical.
 
 Linking `varfile.dll` activates the `var://./...` storage subset (`cpp/plugins/varfile.cpp`). Paths traverse global TJS objects/dictionaries (including arrays by numeric member), leaf files must be Octet values, writes replace the leaf with an Octet, `Storages.isExistentStorage` checks Octet leaves, and `Storages.getListAt` returns Octet member names sorted deterministically. This maps the C++ in-memory stream's read/write and file-list behavior without host filesystem access. Domain names other than `.` are rejected; TJS object properties are the only directory representation, and `varfile` append/update seek modes, local OS paths, and non-Octet stream values are not exposed by this text/storage API. Linking either name does not load an external DLL.
-## C++ comparison and semantic limits
+
+### C++ comparison and semantic limits
 
 - Unsupported native/device calls return errors rather than silently succeeding. Dialogs, file dialogs, and shell execution require handlers supplied by a host; absent handlers report unavailable errors.
 - `System.versionString`/`versionInformation` are stable `krkrgo` project values. `platformName` is the deterministic `GOOS/GOARCH` value.
 - Without a platform system-color table, `System.toActualColor` preserves the low 24-bit RGB payload instead of applying a C++ system-color mapping.
 - `System.exit` records the requested code and returns `ErrSystemExit`; a Go library does not terminate its embedding process.
 
-Graphics natives are detailed in [Graphics, layers, and text](graphics-layer-text.md); sound/video natives are in [Audio and video](audio-video.md).
-
-**C++ reference:** [Kirikiri Z source](https://github.com/krkrz/krkrz). The runtime APIs here model a bounded Go subset and do not imply full native API parity.
+**C++ reference:** [Kirikiri Z source](https://github.com/krkrz/krkrz), especially the TJS/KAG interpreters, project storage, and resource-format implementation. The workspace migration reference is `reference/krkrz_rs`.

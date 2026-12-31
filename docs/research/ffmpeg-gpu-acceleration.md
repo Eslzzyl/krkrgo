@@ -1,5 +1,7 @@
 # FFmpeg GPU 解码与加速参考
 
+本文保留各播放器的硬件解码路径调研。实施顺序与平台验收见 [性能与兼容性路线图](../development/performance-roadmap.md)。
+
 ## 范围与术语
 
 本文整理 mpv、VLC、Kodi 与 FFmpeg 官方资料，服务于 krkrgo 后续媒体路径设计。资料查询日期：2026-10-13。本文只记录公开资料描述的架构与接口，没有对本机 GPU、驱动或播放器进行实测。
@@ -61,16 +63,16 @@ FFmpeg 滤镜文档把 GPU 传输操作单列为 `hwupload`、`hwdownload` 与 `
 
 ## krkrgo 当前状态与 Ebitengine 关联
 
-当前项目文档记录的媒体路径仍采用软件解码构建方案：`internal/media/ffmpeg` 通过 purego 绑定 FFmpeg，视频帧转换为 RGBA 后进入有界队列；运行时要求 `avutil`、`avcodec`、`avformat` 与 `swscale` 的 FFmpeg 9.1 ABI。详见 [音视频移植状态](audio-video.md)。本文保持该构建方案与 GPU 代码现状。
+媒体路径采用软件解码：`internal/media/ffmpeg` 通过 purego 绑定 FFmpeg，视频帧转换为 RGBA 后进入有界队列；运行时要求 `avutil`、`avcodec`、`avformat` 与 `swscale` 的 FFmpeg 9.1 ABI。详见 [音视频参考](../reference/audio-video.md)。
 
-当前图形路径由 CPU 合成 RGBA 快照，再通过 Ebitengine `WritePixels` 上传到 `ebiten.Image`，最后 `DrawImage` 呈现；详见 [图形合成：CPU 与 GPU](graphics-composition.md)。因此当前 GPU 主要承担最终图像呈现，视频解码和图层合成仍使用 CPU 帧模型。
+交互模式默认由 GPU 合成，软件解码生成的 RGBA 可以上传为纹理；无头回放和显式 CPU 模式使用 CPU 合成。详见 [图形合成架构](../reference/graphics.md#composition-architecture)。
 
 后续设计可按以下顺序评估：
 
-1. **先保持现有软件路径。** 软件解码、RGBA 转换、有界队列和 CPU 合成构成可理解的跨平台合同；当前构建继续按此方案发布。
+1. **先保持现有软件解码路径。** 软件解码、RGBA 转换和有界队列继续供 CPU 和 GPU 合成使用。
 2. **再增加能力探测记录。** 记录 FFmpeg 构建中的设备类型、解码器支持、驱动可用性、硬件像素格式和所需传输方向；能力缺失时沿用软件路径。
 3. **优先验证“硬解后取回 CPU”。** 这与 VLC 的模块化说明接近，能继续复用现有 RGBA 队列、脚本图层、截图和 Ebitengine 上传路径，代价是硬件到系统内存传输。
-4. **独立评估 GPU 合成。** 若视频帧与图层都转为 GPU 资源，需要确定 Ebitengine 是否能接收外部纹理或硬件表面，并处理字幕、截图、转场、色彩空间和设备丢失；这属于合成架构设计，不能由硬件解码开关单独解决。
+4. **独立评估外部硬件帧接入。** 当前 GPU 合成接收上传的 RGBA。直接消费硬件解码帧需要验证 Ebitengine 的外部纹理或硬件表面接入，以及截图、转场、色彩空间和设备丢失时的行为。
 5. **保留软件回退。** 解码器、驱动、像素格式、滤镜与渲染器任一环节能力不足时，回到当前软件解码和 RGBA 合成路径，保证媒体队列与脚本时序接口稳定。
 
 ### FFmpeg 硬件解码与 GPU 帧链路（跳过）
@@ -84,7 +86,7 @@ FFmpeg 滤镜文档把 GPU 传输操作单列为 `hwupload`、`hwdownload` 与 `
 - VLC 的官方 VA-API 说明展示了“GPU 解码、CPU 后续模块”的组合方式，适合需要 CPU 合成与任意滤镜的场景；其 GPU 页面同时记录了部分平台的后处理和渲染能力。
 - Kodi 将硬件解码开关、渲染方法、缩放和高精度处理分开配置，说明播放器需要显式表达解码、帧格式、滤镜和呈现阶段。
 - FFmpeg 提供设备上下文、硬件帧池、映射和传输 API，但它不会替应用决定帧的最终归属；应用仍需设计资源生命周期、格式转换、滤镜图与回退路径。
-- krkrgo 当前保持软件解码构建方案。近期设计重点应放在稳定的 RGBA 帧合同与能力探测记录；GPU 解码或 GPU 合成属于后续独立方案，当前文档不引入代码和构建改动。
+- krkrgo 当前保持软件解码构建方案。近期设计重点是稳定的 RGBA 帧接口和后端能力探测；硬件解码与外部 GPU 表面接入可分开验证。
 
 ## 官方资料索引
 

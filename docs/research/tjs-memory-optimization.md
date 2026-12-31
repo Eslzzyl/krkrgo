@@ -1,5 +1,7 @@
 # TJS memory optimization report
 
+Historical investigation. The dispatch registry changes in `3573662` added cleanup on object collection and VM release ([`gc.go`](../../internal/tjs/gc.go)). The lifecycle diagnosis and priority matrix below capture the earlier state. See the [runtime reference](../reference/runtime.md) for current TJS behavior.
+
 ## Status and scope
 
 This document records a static review of the TJS memory model and memory-optimization opportunities. The collector workspace follow-up is implemented in `internal/tjs/gc.go`; the report does not claim a whole-application memory reduction without a dedicated heap measurement.

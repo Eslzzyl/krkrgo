@@ -34,7 +34,7 @@ The equivalent single-file entry point is `go run ./cmd/krkrgo/main.go`; it also
 go run ./cmd/krkrgo run -project /path/to/project
 ```
 
-`-project` accepts a project directory or a specific `.xp3` entry file. Directory inputs search the root and `data/` for `startup.tjs`; file inputs locate the surrounding project and retain its existing archive loading order. `-save-dir` overrides the save-data directory, `-budget` applies an optional instruction limit (zero means unlimited), `-renderer` selects `gpu` or `cpu` with `gpu` as the default, and `-window-scale` sets the physical window multiplier with a default of `1.0`. Runtime buffers and composition use the game's nominal resolution; the host converts the requested physical window size to the platform's window units. Repeat `-game-arg=-name=value` to pass options to `System.getArgument`; for example, `-game-arg=-debugwin=no` disables the game's debug window. `-upscaler off|bilinear|bicubic|anime4k` selects the frame upscaler; it requires the GPU renderer, composes at native resolution, and presents a 2x frame. `-anime4k` is an alias for `-upscaler anime4k`. See [frame upscaling](docs/upscaling.md) for modes, constraints, and implementation details.
+`-project` accepts a project directory or a specific `.xp3` entry file. Directory inputs search the root and `data/` for `startup.tjs`; file inputs locate the surrounding project and retain its existing archive loading order. `-save-dir` overrides the save-data directory, `-budget` applies an optional instruction limit (zero means unlimited), `-renderer` selects `gpu` or `cpu` with `gpu` as the default, and `-window-scale` sets the physical window multiplier with a default of `1.0`. Runtime buffers and composition use the game's nominal resolution; the host converts the requested physical window size to the platform's window units. Repeat `-game-arg=-name=value` to pass options to `System.getArgument`; for example, `-game-arg=-debugwin=no` disables the game's debug window. `-upscaler off|bilinear|bicubic|anime4k` selects the frame upscaler; it requires the GPU renderer, composes at native resolution, and presents a 2x frame. `-anime4k` is an alias for `-upscaler anime4k`. See [frame upscaling](docs/reference/graphics.md#frame-upscaling) for modes, constraints, and implementation details.
 
 ### Extract an XP3 archive
 
@@ -180,15 +180,7 @@ The repository keeps generated binaries, profiles, logs, local replay data, and 
 
 ## Documentation
 
-See the [documentation index](docs/README.md) for domain guides:
-
-- [TJS and KAG](docs/tjs-kag.md)
-- [Assets, storage, and media](docs/assets-storage-media.md)
-- [Runtime and native services](docs/runtime-natives.md)
-- [Graphics, layers, and text](docs/graphics-layer-text.md)
-- [Audio and video](docs/audio-video.md)
-- [Host, Ebitengine, platforms, and dependencies](docs/host-platform.md)
-- [Verification and gaps](docs/verification-and-gaps.md)
+The [documentation index](docs/README.md) links the current engine reference, testing and performance guides, roadmap, and research.
 
 ## Reference implementations
 

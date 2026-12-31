@@ -1,5 +1,7 @@
 # 现代动画与渲染架构报告
 
+本文保留早期设计及参考项目对照。当前的渲染计划、GPU 图层合成和着色器过渡见 [图形参考](../reference/graphics.md)；实施事项见 [性能与兼容性路线图](../development/performance-roadmap.md)。
+
 ## 文档定位
 
 本文讨论 `krkrgo` 面向现代设备的图形动画、资源加载、多核调度和 GPU 渲染方向。目标场景是游戏通过 TJS、KAG 和 Layer 系统驱动的自定义图形动画，包括图层移动、缩放、旋转、透明度变化、场景切换、规则过渡、mask、province 和脚本回调。
@@ -182,9 +184,7 @@ CPU fallback 与 GPU 路径应当共享 Layer visual state 和资源版本。这
 
 官方 C++ 实现已经证明异步图片加载和多线程像素任务具有兼容可行性；现代设计可以继续向数据导向布局、GPU 优先合成、持久纹理、批量动画采样和 AOT 预处理推进。性能目标应当从“让串行 CPU 路径更快”提升为“让主线程只处理语义和提交，让资源与图形工作进入并行流水线”。
 
-## 当前十项优化状态
-
-### 异步资源读取、解码与预取（跳过）
+## 既往评估：异步资源读取、解码与预取
 
 当前 `Session`、`Storage`、TJS VM 和 layer API 使用同步资源结果与确定性 tick 顺序。异步管线需要新增任务生命周期、取消、优先级、CPU/GPU 配额和主线程提交协议；`amairo` 当前回放没有独立的资源切换耗时场景可用于测量收益。本项保留为架构方向，跳过运行时代码。
 
@@ -195,4 +195,4 @@ CPU fallback 与 GPU 路径应当共享 Layer visual state 和资源版本。这
 - 官方 C++：`reference/krkrz/visual/GraphicsLoadThread.cpp`、`reference/krkrz/visual/LayerBitmapIntf.cpp`、`reference/krkrz/utils/win32/ThreadImpl.cpp`、`reference/krkrz/visual/LayerIntf.cpp`、`reference/krkrz/visual/win32/BasicDrawDevice.cpp`。
 - `krkr2-main`：`reference/krkr2-main/cpp/core/visual/RenderManager.cpp`、`reference/krkr2-main/cpp/core/visual/LayerBitmapIntf.cpp`、`reference/krkr2-main/cpp/core/impl/ThreadImpl.cpp`。
 - Rust：`reference/krkrz_rs/crates/krkrz_runtime/src/layer.rs`、`reference/krkrz_rs/crates/krkrz_runtime/src/layer/draw.rs`、`reference/krkrz_rs/crates/krkrz_runtime/src/transition.rs`、`reference/krkrz_rs/crates/krkrz_cli/src/native_host.rs`。
-- 相关现状：`docs/performance.md`、`docs/graphics-composition.md`、`docs/tjs-optimization.md`、`docs/tjs-memory-optimization.md`。
+- 相关文档：[性能报告](../development/performance.md)、[图形参考](../reference/graphics.md)、[TJS 执行优化](tjs-optimization.md)、[TJS 内存优化](tjs-memory-optimization.md)。
