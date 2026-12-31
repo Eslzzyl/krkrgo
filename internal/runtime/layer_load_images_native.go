@@ -56,11 +56,7 @@ func (s *Services) readLayerImageResolved(name string) (string, []byte, error) {
 		return name, data, nil
 	}
 
-	candidates := make([]string, 0, len(layerGraphicExtensions))
-	for _, ext := range layerGraphicExtensions {
-		candidates = append(candidates, name+ext)
-	}
-	resolved, data, err := s.readFirstLayerImage(candidates)
+	resolved, data, err := s.readFirstLayerImage(layerImageMainCandidates(name))
 	if err != nil {
 		return "", nil, fmt.Errorf("Layer.loadImages graphic %q: %w", name, err)
 	}
@@ -78,6 +74,9 @@ func (s *Services) readFirstLayerImage(candidates []string) (string, []byte, err
 	if s.SaveDir != "" {
 		save := s.storagesOverlaySave()
 		for _, candidate := range candidates {
+			if strings.ContainsRune(candidate, '>') {
+				continue
+			}
 			data, err := save.Read(candidate)
 			if err == nil {
 				return candidate, data, nil
@@ -93,7 +92,18 @@ func (s *Services) readFirstLayerImage(candidates []string) (string, []byte, err
 	return s.Storage.ReadFirstExisting(candidates)
 }
 
-func (s *Services) readLayerImageSidecar(name, suffix string) (string, []byte, error) {
+func layerImageMainCandidates(name string) []string {
+	if extractStorageExt(name) != "" {
+		return []string{name}
+	}
+	candidates := make([]string, 0, len(layerGraphicExtensions))
+	for _, ext := range layerGraphicExtensions {
+		candidates = append(candidates, name+ext)
+	}
+	return candidates
+}
+
+func layerImageSidecarCandidates(name, suffix string) []string {
 	ext := extractStorageExt(name)
 	stem := name[:len(name)-len(ext)]
 	candidates := make([]string, 0, len(layerGraphicExtensions)+1)
@@ -106,7 +116,11 @@ func (s *Services) readLayerImageSidecar(name, suffix string) (string, []byte, e
 			candidates = append(candidates, candidate)
 		}
 	}
-	resolved, data, err := s.readFirstLayerImage(candidates)
+	return candidates
+}
+
+func (s *Services) readLayerImageSidecar(name, suffix string) (string, []byte, error) {
+	resolved, data, err := s.readFirstLayerImage(layerImageSidecarCandidates(name, suffix))
 	if err != nil {
 		return "", nil, err
 	}
@@ -115,6 +129,58 @@ func (s *Services) readLayerImageSidecar(name, suffix string) (string, []byte, e
 		return "", nil, fmt.Errorf("%w: Layer.loadImages extension %q", assets.ErrUnsupported, extension)
 	}
 	return resolved, data, nil
+}
+
+// An overlay with any candidate (or an uncertain lookup) must use the normal
+// reader. Checking absence does not read the image or change error ordering.
+func (s *Services) layerImageOverlayAbsent(candidates []string) bool {
+	if s.SaveDir == "" {
+		return true
+	}
+	save := s.storagesOverlaySave()
+	if save.Backend != nil {
+		return false
+	}
+	for _, candidate := range candidates {
+		if strings.ContainsRune(candidate, '>') {
+			continue
+		}
+		_, path, err := save.path(candidate)
+		if errors.Is(err, ErrInvalidSaveName) {
+			continue
+		}
+		if err != nil || save.checkParent(path) != nil {
+			return false
+		}
+		_, err = save.target(path)
+		if !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Services) layerImageArchiveCacheKey(name string, key uint32) (assets.GraphicCacheKey, string, bool) {
+	main := layerImageMainCandidates(name)
+	if !s.layerImageOverlayAbsent(main) {
+		return assets.GraphicCacheKey{}, "", false
+	}
+	resolved, mainVersion, found, eligible := s.Storage.GraphicArchiveProbe(main, extractStorageExt(name) == "")
+	if !eligible || !found || !supportedLayerImageExtension(strings.ToLower(extractStorageExt(resolved))) {
+		return assets.GraphicCacheKey{}, "", false
+	}
+	mask := layerImageSidecarCandidates(resolved, "_m")
+	province := layerImageSidecarCandidates(resolved, "_p")
+	if !s.layerImageOverlayAbsent(mask) || !s.layerImageOverlayAbsent(province) {
+		return assets.GraphicCacheKey{}, "", false
+	}
+	_, maskVersion, _, maskEligible := s.Storage.GraphicArchiveProbe(mask, true)
+	_, provinceVersion, _, provinceEligible := s.Storage.GraphicArchiveProbe(province, true)
+	if !maskEligible || !provinceEligible {
+		return assets.GraphicCacheKey{}, "", false
+	}
+	identity := fmt.Sprintf("%q:%q:%q:%q:%q", name, resolved, mainVersion, maskVersion, provinceVersion)
+	return assets.GraphicCacheKey{Name: identity, ColorKey: key}, resolved, true
 }
 
 func layerImageIndexedFormat(data []byte) bool {
@@ -259,13 +325,22 @@ func (s *Services) layerLoadImages(vm *tjs.VM, layer *Layer, id tjs.ObjectID, ar
 	stallTrace := StallTraceEnabled()
 	var colorKeyTime, maskTime, provinceTime, metadataTime, commitTime time.Duration
 	readStarted := time.Now()
-	resolvedName, data, err := s.readLayerImageResolved(name)
-	readTime := time.Since(readStarted)
-	if err != nil {
-		return tjs.VoidValue, fmt.Errorf("Layer.loadImages %q: %w", name, err)
+	var cacheKey assets.GraphicCacheKey
+	var cached assets.GraphicCacheEntry
+	var cacheHit bool
+	cacheKey, resolvedName, cacheEligible := s.layerImageArchiveCacheKey(name, key)
+	if cacheEligible {
+		cached, cacheHit = s.Storage.GraphicCacheGet(cacheKey)
 	}
-	cacheKey := assets.GraphicCacheKey{Name: resolvedName, ColorKey: key}
-	cached, cacheHit := s.Storage.GraphicCacheGet(cacheKey)
+	var data []byte
+	var err error
+	if !cacheHit {
+		resolvedName, data, err = s.readLayerImageResolved(name)
+		if err != nil {
+			return tjs.VoidValue, fmt.Errorf("Layer.loadImages %q: %w", name, err)
+		}
+	}
+	readTime := time.Since(readStarted)
 	var decoded assets.Image
 	var province []byte
 	var tags map[string]string
@@ -379,13 +454,18 @@ func (s *Services) layerLoadImages(vm *tjs.VM, layer *Layer, id tjs.ObjectID, ar
 		if stallTrace {
 			metadataTime = time.Since(metadataStarted)
 		}
-		s.Storage.GraphicCachePut(cacheKey, assets.GraphicCacheEntry{
-			Width:    decoded.Width,
-			Height:   decoded.Height,
-			RGBA:     decoded.RGBA,
-			Province: province,
-			Metadata: tags,
-		})
+		if cacheEligible {
+			// The archive must still be the version observed before reading.
+			if current, _, ok := s.layerImageArchiveCacheKey(name, key); ok && current == cacheKey {
+				s.Storage.GraphicCachePut(cacheKey, assets.GraphicCacheEntry{
+					Width:    decoded.Width,
+					Height:   decoded.Height,
+					RGBA:     decoded.RGBA,
+					Province: province,
+					Metadata: tags,
+				})
+			}
+		}
 	}
 	result, err := layerImageMetadata(vm, tags)
 	if err != nil {

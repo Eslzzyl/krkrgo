@@ -130,11 +130,21 @@ func (s *Services) hitLayerForInput(vm *tjs.VM, l *Layer, x, y, parentX, parentY
 	if !ok {
 		return nil, nil
 	}
-	if err := s.materializeLayerHitPixels(l, sx, sy); err != nil {
-		return nil, err
+	alpha, sampled := uint8(0), false
+	if l.Hit != HitProvince && l.HitThreshold != 0 {
+		alpha, sampled = deferredMotionHitAlpha(l, sx, sy)
 	}
-	if !layerHitPixel(l, sx, sy) {
-		return nil, nil
+	if sampled {
+		if int(alpha)*int(l.Opacity)/255 < l.HitThreshold {
+			return nil, nil
+		}
+	} else {
+		if err := s.materializeLayerHitPixels(l, sx, sy); err != nil {
+			return nil, err
+		}
+		if !layerHitPixel(l, sx, sy) {
+			return nil, nil
+		}
 	}
 
 	window := layerWindowState(s, l)

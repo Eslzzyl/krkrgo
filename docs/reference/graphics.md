@@ -121,7 +121,10 @@ tag dictionary or `null`. An omitted key preserves decoded alpha; RGB,
 adaptive, palette-index, and matte keys use the bounded Go image/key paths. When
 present, the C++/Rust-compatible `_m` mask sidecar replaces the decoded alpha
 channel, and `_p` province sidecars are decoded and tiled to the main image
-dimensions. Missing storage preserves `assets.ErrNotFound`; malformed images
+dimensions. When the main image and any sidecars resolve to stable mounted
+archive entries, a processed-image cache hit can skip reading their contents.
+Resource lookup order and independent pixel ownership per layer are preserved.
+Missing storage preserves `assets.ErrNotFound`; malformed images
 preserve `assets.ErrMalformed`; unsupported extensions/codecs preserve
 `assets.ErrUnsupported`. JXR is recognized by the native graphic extension order
 but is unsupported because no Go decoder is present.
@@ -370,6 +373,10 @@ off-screen textures and applies the transition shader over those textures, so
 subtree completion never materializes a full CPU RGBA endpoint during GPU
 presentation.
 
+Destination-dependent layer and transition shaders render into a separate
+GPU target. A full-frame result replaces the current target; a partial result
+copies back only its clipped rectangle, preserving the surrounding pixels.
+
 GPU output is compared with the CPU reference using per-channel tolerances.
 Exact bytes can differ across graphics drivers, shader precision, and
 premultiplied intermediate rounding; such differences are expected and must not
@@ -386,9 +393,10 @@ GPU before applying its affine sample, matching the reference motion-layer
 refresh path. Identity redraws through `Layer.assignImages` carry the source
 base pixels and ordered deferred operations into the destination during GPU
 capture, preserving the GPU plan across the reference layer-animation redraw
-loop. Alpha hit tests sample the queued operations at the queried point, so a
-full layer materialization is reserved for province hits or deferred forms that
-cannot be evaluated locally. Static sources use the same copy-on-write base
+loop. Alpha hit tests sample supported queued operations and Motion draws at
+ the queried point. Simple Motion draws with integral device-pixel translations
+keep their GPU state after a hit test. Province hits and complex deferred draws
+use full layer materialization. Static sources use the same copy-on-write base
 snapshot, so an identity redraw does not allocate a second full RGBA surface. A
 full-layer clear supersedes older queued image operations before the host
 submits the plan.

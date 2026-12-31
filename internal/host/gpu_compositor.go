@@ -342,7 +342,6 @@ func (c *GPUCompositor) ensureTargets(width, height int, background [4]uint8) er
 	}
 	bg := color.RGBA{R: background[0], G: background[1], B: background[2], A: background[3]}
 	c.front.Fill(bg)
-	// Each shader pass overwrites the whole back target or copies front first.
 	return nil
 }
 
@@ -805,19 +804,6 @@ func boolToInt(value bool) int {
 	return 0
 }
 
-// The shader reads front and replaces every pixel inside the quad. Only a
-// partial quad needs the previous contents outside its destination rectangle.
-func (c *GPUCompositor) prepareBack(ax, ay, imageLeft, imageTop int32, x0, y0, x1, y1 int64) {
-	left, top := int64(ax)+int64(imageLeft), int64(ay)+int64(imageTop)
-	if left+x0 == 0 && top+y0 == 0 && left+x1 == int64(c.width) && top+y1 == int64(c.height) {
-		return
-	}
-	c.back.DrawImage(c.front, &ebiten.DrawImageOptions{Blend: gpuReplaceBlend})
-	if c.stats != nil {
-		c.stats.gpuTargetCopies++
-	}
-}
-
 func (c *GPUCompositor) shaderUniforms() map[string]any {
 	if c.uniforms == nil {
 		c.uniforms = make(map[string]any, 8)
@@ -827,19 +813,31 @@ func (c *GPUCompositor) shaderUniforms() map[string]any {
 	return c.uniforms
 }
 
-func (c *GPUCompositor) drawQuad(target *ebiten.Image, shader *ebiten.Shader, images [4]*ebiten.Image, x0, y0, x1, y1, sx, sy float32, uniforms map[string]any) {
-	c.vertices = c.vertices[:0]
-	c.vertices = append(c.vertices,
-		ebiten.Vertex{DstX: x0, DstY: y0, SrcX: x0, SrcY: y0},
-		ebiten.Vertex{DstX: x1, DstY: y0, SrcX: x1, SrcY: y0},
-		ebiten.Vertex{DstX: x0, DstY: y1, SrcX: x0, SrcY: y1},
-		ebiten.Vertex{DstX: x1, DstY: y1, SrcX: x1, SrcY: y1},
+// Render destination-dependent shaders into a separate target. Full passes
+// replace front wholesale; partial passes commit only their written pixels.
+func (c *GPUCompositor) drawReplaceQuad(shader *ebiten.Shader, images [4]*ebiten.Image, rect image.Rectangle, origin image.Point, uniforms map[string]any) {
+	x0, y0, x1, y1 := float32(rect.Min.X), float32(rect.Min.Y), float32(rect.Max.X), float32(rect.Max.Y)
+	c.vertices = append(c.vertices[:0],
+		ebiten.Vertex{DstX: x0, DstY: y0, SrcX: x0, SrcY: y0, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+		ebiten.Vertex{DstX: x1, DstY: y0, SrcX: x1, SrcY: y0, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+		ebiten.Vertex{DstX: x0, DstY: y1, SrcX: x0, SrcY: y1, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+		ebiten.Vertex{DstX: x1, DstY: y1, SrcX: x1, SrcY: y1, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
 	)
-	c.sourceOrigin[0], c.sourceOrigin[1] = sx, sy
+	c.sourceOrigin[0], c.sourceOrigin[1] = float32(origin.X), float32(origin.Y)
 	uniforms["SourceOrigin"] = c.sourceOrigin[:]
-	target.DrawTrianglesShader(c.vertices, c.indices, shader, &ebiten.DrawTrianglesShaderOptions{
+	images[0] = c.front
+	c.back.DrawTrianglesShader(c.vertices, c.indices, shader, &ebiten.DrawTrianglesShaderOptions{
 		Blend: gpuReplaceBlend, Uniforms: uniforms, Images: images,
 	})
+	if rect == c.front.Bounds() {
+		c.front, c.back = c.back, c.front
+		return
+	}
+	c.front.DrawTriangles(c.vertices, c.indices, c.back, &ebiten.DrawTrianglesOptions{Blend: gpuReplaceBlend})
+	if c.stats != nil {
+		c.stats.gpuTargetCopies++
+		c.stats.gpuTargetCopyBytes += int64(rect.Dx()) * int64(rect.Dy()) * 4
+	}
 }
 
 func motionSourceHash(draw runtime.RenderMotionDraw) uint64 {
@@ -2110,8 +2108,9 @@ func (c *GPUCompositor) drawNode(plan runtime.RenderPlan, index int, targetType 
 			y1 = int64(renderImageHeight)
 		}
 		if x0 < x1 && y0 < y1 {
+			origin := image.Pt(int(ax)+int(renderImageLeft), int(ay)+int(renderImageTop))
+			rect := image.Rect(int(x0), int(y0), int(x1), int(y1)).Add(origin)
 			var source *ebiten.Image
-			var shader *ebiten.Shader
 			var err error
 			directMotion := false
 			if n.Transition != nil {
@@ -2129,29 +2128,23 @@ func (c *GPUCompositor) drawNode(plan runtime.RenderPlan, index int, targetType 
 				if err != nil {
 					return err
 				}
-				source, shader = src, c.crossfade
+				shader := c.crossfade
+				images := [4]*ebiten.Image{nil, dest, src, nil}
 				uniforms["Phase"] = float32(tr.Phase) / 255
 				uniforms["Opaque"] = boolToFloat(tr.Opaque)
 				uniforms["ZeroDestinationOpaque"] = boolToFloat(tr.ZeroDestinationOpaque)
 				uniforms["LayerOpacity"] = float32(n.Opacity) / 255
-				c.prepareBack(ax, ay, renderImageLeft, renderImageTop, x0, y0, x1, y1)
 				if tr.Method == runtime.RenderTransitionUniversal {
 					rule, err := c.ruleTexture(n.ID, tr)
 					if err != nil {
 						return err
 					}
-					shader = c.universal
-					uniforms["Phase"] = float32(tr.Phase) / 255
+					shader, images[3] = c.universal, rule
 					uniforms["Vague"] = float32(tr.Vague) / 255
-					c.ruleOrigin[0], c.ruleOrigin[1] = float32(ax+renderImageLeft), float32(ay+renderImageTop)
+					c.ruleOrigin[0], c.ruleOrigin[1] = float32(origin.X), float32(origin.Y)
 					uniforms["RuleOrigin"] = c.ruleOrigin[:]
-					images := [4]*ebiten.Image{c.front, dest, src, rule}
-					c.drawQuad(c.back, shader, images, float32(ax+renderImageLeft+int32(x0)), float32(ay+renderImageTop+int32(y0)), float32(ax+renderImageLeft+int32(x1)), float32(ay+renderImageTop+int32(y1)), float32(ax+renderImageLeft), float32(ay+renderImageTop), uniforms)
-				} else {
-					images := [4]*ebiten.Image{c.front, dest, src, nil}
-					c.drawQuad(c.back, shader, images, float32(ax+renderImageLeft+int32(x0)), float32(ay+renderImageTop+int32(y0)), float32(ax+renderImageLeft+int32(x1)), float32(ay+renderImageTop+int32(y1)), float32(ax+renderImageLeft), float32(ay+renderImageTop), uniforms)
 				}
-				c.front, c.back = c.back, c.front
+				c.drawReplaceQuad(shader, images, rect, origin, uniforms)
 			} else {
 				sourceWidth, sourceHeight := n.ImageWidth, n.ImageHeight
 				if n.Motion != nil {
@@ -2190,11 +2183,10 @@ func (c *GPUCompositor) drawNode(plan runtime.RenderPlan, index int, targetType 
 					} else if n.Type == runtime.LayerAlpha && targetType == runtime.LayerBinder {
 						c.drawAlphaLayer(source, x0, y0, x1, y1, ax, ay, n)
 					} else {
-						shader = c.shaders[gpuMethodKey{n.Type, targetType, n.HoldAlpha}]
+						shader := c.shaders[gpuMethodKey{n.Type, targetType, n.HoldAlpha}]
 						if shader == nil {
 							return fmt.Errorf("unsupported GPU layer type %d", n.Type)
 						}
-						c.prepareBack(ax, ay, n.ImageLeft, n.ImageTop, x0, y0, x1, y1)
 						uniforms := c.shaderUniforms()
 						uniforms["Mode"] = float32(n.Type)
 						uniforms["TargetType"] = float32(targetType)
@@ -2228,8 +2220,7 @@ func (c *GPUCompositor) drawNode(plan runtime.RenderPlan, index int, targetType 
 						} else {
 							uniforms["SourceLinear"] = float32(0)
 						}
-						c.drawQuad(c.back, shader, [4]*ebiten.Image{c.front, source, nil, nil}, float32(ax+n.ImageLeft+int32(x0)), float32(ay+n.ImageTop+int32(y0)), float32(ax+n.ImageLeft+int32(x1)), float32(ay+n.ImageTop+int32(y1)), float32(ax+n.ImageLeft), float32(ay+n.ImageTop), uniforms)
-						c.front, c.back = c.back, c.front
+						c.drawReplaceQuad(shader, [4]*ebiten.Image{nil, source}, rect, origin, uniforms)
 					}
 				}
 			}

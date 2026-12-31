@@ -957,7 +957,7 @@ func (s *Storage) ReadFirstExisting(names []string) (string, []byte, error) {
 		return "", nil, ErrNotFound
 	}
 	if s.backend == nil && len(s.searchPaths) > 0 {
-		if name, data, found, fallback, err := s.readFirstLooseExistingWithSearchPaths(names); err != nil {
+		if name, data, found, fallback, err := s.readFirstLooseExistingWithSearchPaths(names, nil); err != nil {
 			return "", nil, err
 		} else if found {
 			return name, data, nil
@@ -993,7 +993,7 @@ func (s *Storage) ReadFirstExisting(names []string) (string, []byte, error) {
 	return "", nil, ErrNotFound
 }
 
-func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string) (string, []byte, bool, bool, error) {
+func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string, probe func(int, string) bool) (string, []byte, bool, bool, error) {
 	type candidate struct {
 		normalized string
 		directory  string
@@ -1057,6 +1057,12 @@ func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string) (string,
 				if _, ok := archive.Entries[member]; !ok {
 					continue
 				}
+				if probe != nil {
+					if !probe(root.archiveIndex, member) {
+						return "", nil, false, true, ErrUnsupported
+					}
+					return candidate.normalized, nil, true, fallback, nil
+				}
 				data, err := archive.Read(member)
 				if err == nil {
 					return candidate.normalized, data, true, fallback, nil
@@ -1071,6 +1077,12 @@ func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string) (string,
 				archiveName = strings.TrimSuffix(root.name, "/") + "/" + candidate.normalized
 			}
 			if index, member, ok := s.archiveLocation(archiveName); ok {
+				if probe != nil {
+					if !probe(index, member) {
+						return "", nil, false, true, ErrUnsupported
+					}
+					return candidate.normalized, nil, true, fallback, nil
+				}
 				data, err := s.Archives[index].Read(member)
 				if err == nil {
 					return candidate.normalized, data, true, fallback, nil
@@ -1143,6 +1155,9 @@ func (s *Storage) readFirstLooseExistingWithSearchPaths(names []string) (string,
 			}
 			if !info.Mode().IsRegular() {
 				continue
+			}
+			if probe != nil {
+				return "", nil, false, true, ErrUnsupported
 			}
 			data, err := s.readLoosePath(canonical)
 			if err != nil {

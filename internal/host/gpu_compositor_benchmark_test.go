@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
@@ -23,6 +24,42 @@ func BenchmarkGPUComposeNativeLayers(b *testing.B) {
 			benchmarkGPUCompose(b, benchmarkGPUPlan(width, height, layers, layerType.typ), true)
 		})
 	}
+}
+
+func BenchmarkGPUComposeLocalAlpha(b *testing.B) {
+	const width, height = 1280, 720
+	const layerWidth, layerHeight = 160, 96
+	plan := runtime.RenderPlan{
+		Width: width, Height: height,
+		ChildIndices: []int{1},
+		Nodes: []runtime.RenderNode{
+			{ID: 1, Type: runtime.LayerOpaque, Visible: true, Opacity: 255, ChildCount: 1,
+				Bounds: runtime.Rect{Width: width, Height: height}, ImageWidth: width, ImageHeight: height, ImageClear: true},
+			{ID: 2, Type: runtime.LayerAlpha, Visible: true, Opacity: 192, ImageHash: 1,
+				Bounds: runtime.Rect{Y: 24, Width: layerWidth, Height: layerHeight}, ImageWidth: layerWidth, ImageHeight: layerHeight,
+				RGBA: bytes.Repeat([]byte{32, 96, 160, 128}, layerWidth*layerHeight)},
+		},
+	}
+	compositor, err := NewGPUCompositor()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer compositor.Deallocate()
+	if _, err := compositor.Compose(plan); err != nil {
+		b.Fatal(err)
+	}
+	stats := &renderStats{}
+	compositor.stats = stats
+	b.ResetTimer()
+	for i := range b.N {
+		plan.Nodes[1].Bounds.X = int32(i % (width - layerWidth))
+		if _, err := compositor.Compose(plan); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(stats.gpuTargetCopies)/float64(b.N), "copies/op")
+	b.ReportMetric(float64(stats.gpuTargetCopyBytes)/float64(b.N), "copy-B/op")
 }
 
 func BenchmarkGPUComposeMotionSourceSharing(b *testing.B) {

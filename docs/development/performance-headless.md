@@ -218,6 +218,14 @@ go test ./internal/host -run '^$' -bench '^BenchmarkGPUComposeNativeLayers/(opaq
 优化前后均使用 1280×720 binder、8 个全画面原生图层、复用纹理和同一 Windows amd64 环境。
 
 
+### GPU 局部 Alpha 合成
+
+`BenchmarkGPUComposeLocalAlpha` 在 1280×720 的 Opaque 根层上移动一个 160×96 Alpha 图层。Windows amd64 上各运行三次、每次 100 次操作：前后均提交一次复制，`copy-B/op` 从 3,686,400 降至 61,440（减少 98.3%）。Go 命令提交时间中位数从 2.45 µs 增至 4.17 µs，均为 22 allocs/op。GPU 执行时间及显存实际传输量由实窗环境另测。
+
+```sh
+go test ./internal/host -run '^$' -bench '^BenchmarkGPUComposeLocalAlpha$' -benchmem -benchtime=100x -count=3
+```
+
 ### host 上传准备
 
 | Benchmark | 中位数 | 分配 |

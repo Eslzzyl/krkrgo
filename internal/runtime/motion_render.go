@@ -81,6 +81,55 @@ func motionClearSourceCaches(resource *motionResource) {
 	resource.canvasValid = false
 }
 
+// deferredMotionHitAlpha samples the exact integer-translation raster path used
+// by materializeGPUMotion. More involved draws still require materialization.
+func deferredMotionHitAlpha(l *Layer, x, y int32) (uint8, bool) {
+	if l == nil || l.gpuMotion == nil || l.gpuStretch != nil || len(l.gpuImageOps) != 0 ||
+		l.ImageWidth <= 0 || l.ImageHeight <= 0 {
+		return 0, false
+	}
+	motion := l.gpuMotion
+	for i := range motion.Items {
+		if motion.Items[i].Group != nil {
+			return 0, false
+		}
+	}
+	// Validate every draw before sampling, including draws outside the queried
+	// pixel, so invalid sources still take the error-producing materialization path.
+	for i := range motion.Draws {
+		draw := &motion.Draws[i]
+		if draw.Width <= 0 || draw.Height <= 0 ||
+			uint64(draw.Width)*uint64(draw.Height)*4 != uint64(len(draw.RGBA)) ||
+			draw.A != 1 || draw.B != 0 || draw.C != 0 || draw.D != 1 ||
+			draw.HasViewport || len(draw.Vertices) != 0 || len(draw.Indices) != 0 {
+			return 0, false
+		}
+		centerX := float64(l.deviceWidth())/2 + (draw.TX - float64(l.deviceWidth())/2)
+		centerY := float64(l.deviceHeight())/2 + (draw.TY - float64(l.deviceHeight())/2)
+		if math.IsNaN(centerX) || math.Abs(centerX) > 1e9 || math.Trunc(centerX) != centerX ||
+			math.IsNaN(centerY) || math.Abs(centerY) > 1e9 || math.Trunc(centerY) != centerY {
+			return 0, false
+		}
+	}
+	var pixel [4]byte
+	for i := range motion.Draws {
+		draw := &motion.Draws[i]
+		centerX := float64(l.deviceWidth())/2 + (draw.TX - float64(l.deviceWidth())/2)
+		centerY := float64(l.deviceHeight())/2 + (draw.TY - float64(l.deviceHeight())/2)
+		sx, sy := float64(x)-centerX, float64(y)-centerY
+		if sx < 0 || sy < 0 || sx >= float64(draw.Width) || sy >= float64(draw.Height) {
+			continue
+		}
+		i := (int(sy)*int(draw.Width) + int(sx)) * 4
+		source := draw.RGBA[i : i+4]
+		if source[3] != 0 && draw.Opacity != 0 {
+			alpha := uint8(uint16(source[3]) * uint16(draw.Opacity) / 255)
+			blendMotionPixel(pixel[:], source, alpha, motionBlendMode(int64(draw.Blend)))
+		}
+	}
+	return pixel[3], true
+}
+
 func (l *Layer) materializeGPUMotion() error {
 	if l == nil || l.gpuMotion == nil {
 		return nil

@@ -1,8 +1,82 @@
 package assets
 
-import "sync"
+import (
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+)
 
 const maxGraphicCacheEntries = 4096
+
+// GraphicArchiveProbe resolves image candidates without reading their bytes.
+// It succeeds only for absent candidates or unprotected members of local,
+// unchanged mounted archives; all other sources use the ordinary read path.
+// first selects ReadFirstExisting's candidate ordering rather than Read's.
+func (s *Storage) GraphicArchiveProbe(names []string, first bool) (resolved, version string, found, eligible bool) {
+	if s == nil || s.backend != nil || len(names) == 0 {
+		return "", "", false, false
+	}
+	probe := func(index int, member string) bool {
+		if index < 0 || index >= len(s.Archives) {
+			return false
+		}
+		archive := s.Archives[index]
+		entry, exists := archive.Entries[member]
+		if !exists || entry.Encrypted {
+			return false
+		}
+		file, ok := archive.file.(interface{ Stat() (os.FileInfo, error) })
+		if !ok {
+			return false
+		}
+		opened, err := file.Stat()
+		if err != nil || !opened.Mode().IsRegular() {
+			return false
+		}
+		current, err := os.Stat(archive.Path)
+		if err != nil || !os.SameFile(opened, current) {
+			return false
+		}
+		version = fmt.Sprintf("%d:%s:%d:%d", index, member, opened.Size(), opened.ModTime().UnixNano())
+		return true
+	}
+	if first && len(s.searchPaths) > 0 {
+		name, _, hit, fallback, err := s.readFirstLooseExistingWithSearchPaths(names, probe)
+		if err != nil {
+			return "", "", false, false
+		}
+		if hit {
+			return name, version, true, true
+		}
+		if !fallback {
+			return "", "", false, true
+		}
+	}
+	for _, name := range names {
+		normalized, err := s.normalize(name, false)
+		if err != nil {
+			return "", "", false, false
+		}
+		located, err := s.Resolve(normalized)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return "", "", false, false
+		}
+		loose, err := s.loosePath(located)
+		if err != nil || loose != "" {
+			return "", "", false, false
+		}
+		index, member, ok := s.archiveLocation(located)
+		if !ok || !probe(index, member) {
+			return "", "", false, false
+		}
+		return name, version, true, true
+	}
+	return "", "", false, true
+}
 
 // GraphicCacheKey identifies one fully processed graphic request.
 type GraphicCacheKey struct {

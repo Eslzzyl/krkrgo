@@ -106,6 +106,65 @@ func TestImageDecodeCacheMaintainsIndexedLRU(t *testing.T) {
 	}
 }
 
+type countingGraphicArchiveFile struct {
+	*os.File
+	reads *int
+}
+
+func (f *countingGraphicArchiveFile) ReadAt(p []byte, offset int64) (int, error) {
+	(*f.reads)++
+	return f.File.ReadAt(p, offset)
+}
+
+func TestGraphicArchiveProbeDoesNotReadImageDependencies(t *testing.T) {
+	project := t.TempDir()
+	for _, name := range []string{"sprite.png", "sprite_m.png", "sprite_p.png"} {
+		path := filepath.Join(project, name+".xp3")
+		if err := os.WriteFile(path, xp3TestArchive(name, []byte(name)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	storage, err := OpenStorage(project, core.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeArchivesOnCleanup(t, storage)
+	reads := 0
+	for _, archive := range storage.Archives {
+		archive.file = &countingGraphicArchiveFile{File: archive.file.(*os.File), reads: &reads}
+	}
+	candidates := [][]string{{"sprite.bmp", "sprite.png"}, {"sprite_m.bmp", "sprite_m.png"}, {"sprite_p.bmp", "sprite_p.png"}}
+	for _, names := range candidates {
+		before := reads
+		name, _, found, eligible := storage.GraphicArchiveProbe(names, true)
+		if !eligible || !found || name != names[1] || reads != before {
+			t.Fatalf("probe %v = %q, found=%v eligible=%v, reads=%d", names, name, found, eligible, reads-before)
+		}
+		_, data, err := storage.ReadFirstExisting(names)
+		if err != nil || string(data) != names[1] {
+			t.Fatalf("read %v = %q, err=%v", names, data, err)
+		}
+	}
+	if reads < len(candidates) {
+		t.Fatalf("archive reads = %d, want at least %d", reads, len(candidates))
+	}
+	before := reads
+	for _, names := range candidates {
+		if _, _, found, eligible := storage.GraphicArchiveProbe(names, true); !found || !eligible {
+			t.Fatalf("warm probe %v: found=%v eligible=%v", names, found, eligible)
+		}
+	}
+	if reads != before {
+		t.Fatalf("warm probes read %d archive segments", reads-before)
+	}
+	if err := os.WriteFile(filepath.Join(project, "sprite_m.png"), []byte("loose"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, eligible := storage.GraphicArchiveProbe(candidates[1], true); eligible {
+		t.Fatal("probe accepted a newly created loose sidecar")
+	}
+}
+
 var benchmarkImageCachePixel byte
 
 func BenchmarkImageDecodeCacheLargeLookup(b *testing.B) {

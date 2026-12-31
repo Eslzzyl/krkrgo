@@ -96,45 +96,46 @@ type win32DialogIMECommit struct {
 
 // renderStats is opt-in to keep clock reads and logging out of normal runs.
 type renderStats struct {
-	enabled          bool
-	stallTrace       bool
-	started          time.Time
-	lastUpdateStart  time.Time
-	updates          int
-	changedFrames    int
-	draws            int
-	newFrameDraws    int
-	repeatedDraws    int
-	serial           uint64
-	update           time.Duration
-	tick             time.Duration
-	audio            time.Duration
-	capture          time.Duration
-	upload           time.Duration
-	draw             time.Duration
-	drawInterval     time.Duration
-	drawIntervals    int
-	minDrawInterval  time.Duration
-	maxDrawInterval  time.Duration
-	lastDrawAt       time.Time
-	lastDrawSerial   uint64
-	changedPixels    int64
-	totalPixels      int64
-	firstUpdateAt    time.Time
-	firstDrawAt      time.Time
-	firstSurface     time.Duration
-	firstNewImage    time.Duration
-	firstResize      time.Duration
-	firstPixelsAlloc time.Duration
-	firstUploadAlloc time.Duration
-	firstSubImage    time.Duration
-	firstWritePixels time.Duration
-	writePixelsTotal time.Duration
-	writePixelsCalls int
-	writePixelsBytes int64
-	subImageCalls    int
-	gpuReuses        int
-	gpuTargetCopies  int
+	enabled            bool
+	stallTrace         bool
+	started            time.Time
+	lastUpdateStart    time.Time
+	updates            int
+	changedFrames      int
+	draws              int
+	newFrameDraws      int
+	repeatedDraws      int
+	serial             uint64
+	update             time.Duration
+	tick               time.Duration
+	audio              time.Duration
+	capture            time.Duration
+	upload             time.Duration
+	draw               time.Duration
+	drawInterval       time.Duration
+	drawIntervals      int
+	minDrawInterval    time.Duration
+	maxDrawInterval    time.Duration
+	lastDrawAt         time.Time
+	lastDrawSerial     uint64
+	changedPixels      int64
+	totalPixels        int64
+	firstUpdateAt      time.Time
+	firstDrawAt        time.Time
+	firstSurface       time.Duration
+	firstNewImage      time.Duration
+	firstResize        time.Duration
+	firstPixelsAlloc   time.Duration
+	firstUploadAlloc   time.Duration
+	firstSubImage      time.Duration
+	firstWritePixels   time.Duration
+	writePixelsTotal   time.Duration
+	writePixelsCalls   int
+	writePixelsBytes   int64
+	subImageCalls      int
+	gpuReuses          int
+	gpuTargetCopies    int
+	gpuTargetCopyBytes int64
 }
 
 func (s *renderStats) recordFirstUpdate(at time.Time) {
@@ -264,7 +265,7 @@ func (s *renderStats) recordDraw(serial uint64, draw time.Duration) {
 	if s.totalPixels != 0 {
 		changePercent = fmt.Sprintf("%.2f", 100*float64(s.changedPixels)/float64(s.totalPixels))
 	}
-	log.Printf("window-render-stats interval=%s updates=%d update_fps=%.1f changed_frames=%d changed_frame_pct=%.1f content_changed_pixels_pct=%s frame_serial=%d draw_calls=%d draw_fps=%.1f draw_interval_avg=%s draw_interval_min=%s draw_interval_max=%s submitted_serial=%d new_frame_draws=%d repeated_frame_draws=%d update_avg=%s tick_avg=%s audio_avg=%s capture_avg=%s upload_avg=%s drawimage_avg=%s first_update_start=recorded first_draw_entry_after_update=%s first_surface_create=%s first_new_image=%s first_window_resize=%s first_pixel_buffer_alloc=%s first_upload_buffer_alloc=%s first_subimage_request=%s subimage_requests=%d first_writepixels=%s writepixels_requests=%d writepixels_avg=%s writepixels_bytes_total=%d gpu_reuses=%d gpu_target_copies=%d vsync_enabled=%t actual_fps=%.1f actual_tps=%.1f present_swap_serial=unavailable",
+	log.Printf("window-render-stats interval=%s updates=%d update_fps=%.1f changed_frames=%d changed_frame_pct=%.1f content_changed_pixels_pct=%s frame_serial=%d draw_calls=%d draw_fps=%.1f draw_interval_avg=%s draw_interval_min=%s draw_interval_max=%s submitted_serial=%d new_frame_draws=%d repeated_frame_draws=%d update_avg=%s tick_avg=%s audio_avg=%s capture_avg=%s upload_avg=%s drawimage_avg=%s first_update_start=recorded first_draw_entry_after_update=%s first_surface_create=%s first_new_image=%s first_window_resize=%s first_pixel_buffer_alloc=%s first_upload_buffer_alloc=%s first_subimage_request=%s subimage_requests=%d first_writepixels=%s writepixels_requests=%d writepixels_avg=%s writepixels_bytes_total=%d gpu_reuses=%d gpu_target_copies=%d gpu_target_copy_bytes=%d vsync_enabled=%t actual_fps=%.1f actual_tps=%.1f present_swap_serial=unavailable",
 		elapsed.Round(time.Millisecond),
 		s.updates, float64(s.updates)/elapsed.Seconds(),
 		s.changedFrames, percentage(s.changedFrames, s.updates), changePercent, s.serial,
@@ -280,13 +281,13 @@ func (s *renderStats) recordDraw(serial uint64, draw time.Duration) {
 		s.firstDrawAfterUpdate(), s.firstSurface, s.firstNewImage, s.firstResize,
 		s.firstPixelsAlloc, s.firstUploadAlloc, s.firstSubImage, s.subImageCalls,
 		s.firstWritePixels, s.writePixelsCalls, avg(s.writePixelsTotal, s.writePixelsCalls),
-		s.writePixelsBytes, s.gpuReuses, s.gpuTargetCopies,
+		s.writePixelsBytes, s.gpuReuses, s.gpuTargetCopies, s.gpuTargetCopyBytes,
 		ebiten.IsVsyncEnabled(), ebiten.ActualFPS(), ebiten.ActualTPS())
 	s.started = now
 	s.updates, s.changedFrames, s.draws, s.newFrameDraws, s.repeatedDraws = 0, 0, 0, 0, 0
 	s.update, s.tick, s.audio, s.capture, s.upload, s.draw = 0, 0, 0, 0, 0, 0
 	s.changedPixels, s.totalPixels = 0, 0
-	s.gpuReuses, s.gpuTargetCopies = 0, 0
+	s.gpuReuses, s.gpuTargetCopies, s.gpuTargetCopyBytes = 0, 0, 0
 	s.drawInterval, s.drawIntervals, s.minDrawInterval, s.maxDrawInterval = 0, 0, 0, 0
 }
 

@@ -76,9 +76,11 @@ hardware refresh timing or end-to-end displayed-frame latency.
 - `capture_avg` is the capture part of `tick_avg`; `upload_avg` covers host
   presentation preparation, including GPU composition and post-processing.
 - On GPU, `changed_frames` counts compositions and `gpu_reuses` counts cached
-  frames per reporting interval. `gpu_target_copies` counts full front-to-back
-  copies for partial shader passes, including transition endpoints. These are
-  commands submitted by Go. `content_changed_pixels_pct` is `unavailable` on
+  frames per reporting interval. `gpu_target_copies` counts partial shader
+  results copied back to the composited frame, including transition endpoints.
+  `gpu_target_copy_bytes` sums the RGBA size of those rectangles in the interval.
+  These describe submitted commands, not physical GPU bandwidth.
+  `content_changed_pixels_pct` is `unavailable` on
   GPU; the CPU renderer computes it during pixel comparison.
 - `writepixels_requests`, `writepixels_bytes_total` and `writepixels_avg` are
   cumulative across the game, covering CPU presentation and GPU compositor

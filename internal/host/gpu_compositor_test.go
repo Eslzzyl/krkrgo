@@ -120,7 +120,7 @@ func videoOverlayScene(t *testing.T, bounds runtime.Rect) *runtime.Services {
 	return s
 }
 
-func TestGPUVideoOverlayReadback(t *testing.T) {
+func TestGPUCompositorReadback(t *testing.T) {
 	if os.Getenv("KRKRGO_TEST_GPU_READBACK") == "" {
 		t.Skip("requires an Ebitengine window and graphics readback")
 	}
@@ -134,29 +134,15 @@ func TestGPUVideoOverlayReadback(t *testing.T) {
 		{Width: 7, Height: 3}, {Width: 1, Height: 1}, {X: -1, Y: -2, Width: 5, Height: 5}, {X: 3, Width: 2, Height: 2},
 	} {
 		s := videoOverlayScene(t, bounds)
-		plan, err := s.CaptureRenderPlan()
-		if err != nil {
-			t.Fatal(err)
-		}
-		want, err := s.CaptureFrame()
-		if err != nil {
-			t.Fatal(err)
-		}
-		game.checks = append(game.checks, func() error {
-			result, err := compositor.Compose(plan)
-			if err != nil {
-				return err
-			}
-			pixels := make([]byte, len(want.RGBA))
-			result.ReadPixels(pixels)
-			for i, pixel := range pixels {
-				delta := int(pixel) - int(want.RGBA[i])
-				if delta < -2 || delta > 2 {
-					return fmt.Errorf("bounds %+v, pixel (%d,%d) channel %d: GPU=%d CPU=%d", bounds, i/4%6, i/24, i%4, pixel, want.RGBA[i])
-				}
-			}
-			return nil
-		})
+		game.checks = append(game.checks, gpuCPUReadbackCheck(t, compositor, s, fmt.Sprintf("video bounds %+v", bounds)))
+	}
+	for _, offset := range []int32{-1, 1, 3} {
+		s := localAlphaScene(t, offset)
+		game.checks = append(game.checks, gpuCPUReadbackCheck(t, compositor, s, fmt.Sprintf("overlapping alpha layers at %d", offset)))
+	}
+	game.checks = append(game.checks, specialBlendReadbackCheck(compositor))
+	for _, universal := range []bool{false, true} {
+		game.checks = append(game.checks, clippedTransitionReadbackCheck(compositor, universal))
 	}
 	ebiten.SetWindowSize(64, 48)
 	if err := ebiten.RunGame(game); err != nil {
@@ -165,6 +151,134 @@ func TestGPUVideoOverlayReadback(t *testing.T) {
 	if err := game.err; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func gpuCPUReadbackCheck(t *testing.T, compositor *GPUCompositor, s *runtime.Services, name string) func() error {
+	t.Helper()
+	plan, err := s.CaptureRenderPlan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := s.CaptureFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make([]byte, len(frame.RGBA))
+	premultipliedPixels(frame.RGBA, want, false)
+	return gpuReadbackCheck(compositor, plan, want, name, 2)
+}
+
+func gpuReadbackCheck(compositor *GPUCompositor, plan runtime.RenderPlan, want []byte, name string, tolerance int) func() error {
+	return func() error {
+		result, err := compositor.Compose(plan)
+		if err != nil {
+			return err
+		}
+		pixels := make([]byte, len(want))
+		result.ReadPixels(pixels)
+		for i, pixel := range pixels {
+			delta := int(pixel) - int(want[i])
+			if delta < -tolerance || delta > tolerance {
+				width := int(plan.Width)
+				return fmt.Errorf("%s, pixel (%d,%d) channel %d: GPU=%d CPU=%d", name, i/4%width, i/4/width, i%4, pixel, want[i])
+			}
+		}
+		return nil
+	}
+}
+
+func localAlphaScene(t *testing.T, offset int32) *runtime.Services {
+	t.Helper()
+	s := runtime.DefaultServices()
+	root := runtime.NewRootLayer(1, 6, 4)
+	root.Type = runtime.LayerOpaque
+	if err := root.SetRGBA(6, 4, bytes.Repeat([]byte{32, 64, 96, 255}, 24)); err != nil {
+		t.Fatal(err)
+	}
+	s.SetRoot(root)
+	add := func(parent *runtime.Layer, id runtime.LayerID, typ runtime.LayerType, x, y int32, pixel []byte) *runtime.Layer {
+		l := runtime.NewLayer(id)
+		l.Type, l.Opacity = typ, 192
+		if err := l.SetSize(4, 3); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.SetRGBA(4, 3, bytes.Repeat(pixel, 12)); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.SetClip(runtime.Rect{X: 1, Width: 3, Height: 2}); err != nil {
+			t.Fatal(err)
+		}
+		l.SetPosition(x, y)
+		if err := parent.AddChild(l); err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	alpha := add(root, 2, runtime.LayerAlpha, offset, 1, []byte{192, 0, 64, 128})
+	add(alpha, 3, runtime.LayerAlpha, 1, -1, []byte{0, 192, 128, 160})
+	return s
+}
+
+func specialBlendReadbackCheck(compositor *GPUCompositor) func() error {
+	const width, height = 4, 2
+	pixel := []byte{128, 192, 32, 160}
+	root := runtime.RenderNode{ID: 1, Bounds: runtime.Rect{Width: width, Height: height}, Type: runtime.LayerAlpha,
+		Visible: true, Opacity: 255, ImageWidth: width, ImageHeight: height,
+		RGBA: bytes.Repeat([]byte{64, 128, 192, 192}, width*height), ImageHash: 1, ChildCount: 1}
+	local := runtime.RenderNode{ID: 2, Bounds: runtime.Rect{X: 1, Y: 1, Width: 2, Height: 1}, Type: runtime.LayerPSMultiplicative,
+		Visible: true, Opacity: 192, ImageWidth: 2, ImageHeight: 1, RGBA: bytes.Repeat(pixel, 2), ImageHash: 2,
+		Clip: runtime.Rect{X: 1, Width: 1, Height: 1}, ClipSet: true, HoldAlpha: true}
+	// Multiplicative mode leaves the destination intact where the source is
+	// transparent. Pad the source to force a whole-target pass as the reference.
+	full := local
+	full.Bounds, full.ImageWidth, full.ImageHeight = root.Bounds, width, height
+	full.ClipSet, full.ImageHash = false, 3
+	full.RGBA = make([]byte, width*height*4)
+	copy(full.RGBA[(width+2)*4:], pixel)
+	plan := runtime.RenderPlan{Width: width, Height: height, ChildIndices: []int{1}, Nodes: []runtime.RenderNode{root, full}}
+	return func() error {
+		result, err := compositor.Compose(plan)
+		if err != nil {
+			return err
+		}
+		want := make([]byte, width*height*4)
+		result.ReadPixels(want)
+		partial := plan
+		partial.Nodes = []runtime.RenderNode{root, local}
+		return gpuReadbackCheck(compositor, partial, want, "clipped multiply with holdAlpha", 0)()
+	}
+}
+
+func clippedTransitionReadbackCheck(compositor *GPUCompositor, universal bool) func() error {
+	background, red, blue := []byte{16, 32, 64, 255}, []byte{255, 0, 0, 255}, []byte{0, 0, 255, 255}
+	transition := &runtime.RenderTransition{
+		Method: runtime.RenderTransitionCrossfade, Phase: 255, Opaque: true,
+		ImageWidth: 2, ImageHeight: 1,
+		DestinationRGBA: bytes.Repeat(red, 2), DestinationHash: 2,
+		SourceRGBA: bytes.Repeat(blue, 2), SourceHash: 3,
+	}
+	if universal {
+		transition.Method = runtime.RenderTransitionUniversal
+		transition.RuleWidth, transition.RuleHeight = 2, 1
+		transition.Rule = []byte{0, 255}
+		transition.RuleHash = 4
+	}
+	plan := runtime.RenderPlan{
+		Width: 4, Height: 2, ChildIndices: []int{1},
+		Nodes: []runtime.RenderNode{
+			{ID: 1, Bounds: runtime.Rect{Width: 4, Height: 2}, Type: runtime.LayerOpaque, Visible: true, Opacity: 255,
+				ImageWidth: 4, ImageHeight: 2, RGBA: bytes.Repeat(background, 8), ImageHash: 1, ChildCount: 1},
+			{ID: 2, Bounds: runtime.Rect{X: 1, Y: 1, Width: 2, Height: 1}, Type: runtime.LayerAlpha, Visible: true, Opacity: 255,
+				ImageWidth: 2, ImageHeight: 1, Clip: runtime.Rect{X: 1, Width: 1, Height: 1}, ClipSet: true, Transition: transition},
+		},
+	}
+	want := bytes.Repeat(background, 8)
+	pixel := blue
+	if universal {
+		pixel = red
+	}
+	copy(want[(4+2)*4:], pixel)
+	return gpuReadbackCheck(compositor, plan, want, fmt.Sprintf("clipped transition universal=%t", universal), 0)
 }
 
 type gpuReadbackTestGame struct {
@@ -216,8 +330,8 @@ func TestGPUFrameReuseAndPartialUploads(t *testing.T) {
 	}
 	first := compose()
 	plan.StateHashStable = true
-	if compose() != first || stats.gpuReuses != 1 || stats.changedFrames != 1 || stats.gpuTargetCopies != 0 {
-		t.Fatalf("full-screen draw and immediate reuse: changes=%d reused=%d copies=%d", stats.changedFrames, stats.gpuReuses, stats.gpuTargetCopies)
+	if compose() != first || stats.gpuReuses != 1 || stats.changedFrames != 1 || stats.gpuTargetCopies != 0 || stats.gpuTargetCopyBytes != 0 {
+		t.Fatalf("full-screen draw and immediate reuse: changes=%d reused=%d copies=%d copy bytes=%d", stats.changedFrames, stats.gpuReuses, stats.gpuTargetCopies, stats.gpuTargetCopyBytes)
 	}
 	plan.StateHash++
 	n := &plan.Nodes[0]
@@ -226,8 +340,8 @@ func TestGPUFrameReuseAndPartialUploads(t *testing.T) {
 	n.ImageDirty, n.ImageDirtyValid = runtime.Rect{Width: 1, Height: 1}, true
 	n.Clip, n.ClipSet = n.ImageDirty, true
 	compose()
-	if stats.changedFrames != 2 || stats.gpuTargetCopies != 1 || stats.writePixelsCalls != 2 || stats.writePixelsBytes != 20 || stats.subImageCalls != 1 {
-		t.Fatalf("partial draw: changes=%d copies=%d uploads=%d bytes=%d regions=%d", stats.changedFrames, stats.gpuTargetCopies, stats.writePixelsCalls, stats.writePixelsBytes, stats.subImageCalls)
+	if stats.changedFrames != 2 || stats.gpuTargetCopies != 1 || stats.gpuTargetCopyBytes != 4 || stats.writePixelsCalls != 2 || stats.writePixelsBytes != 20 || stats.subImageCalls != 1 {
+		t.Fatalf("partial draw: changes=%d copies=%d copy bytes=%d uploads=%d uploaded bytes=%d regions=%d", stats.changedFrames, stats.gpuTargetCopies, stats.gpuTargetCopyBytes, stats.writePixelsCalls, stats.writePixelsBytes, stats.subImageCalls)
 	}
 	plan.StateHashValid = false
 	compose()

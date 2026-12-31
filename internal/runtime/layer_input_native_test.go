@@ -666,8 +666,124 @@ image.visible = true;
 	} else if !truth {
 		t.Fatal("in-image getLayerAt missed the deferred motion layer")
 	}
-	if imageLayer.gpuMotion != nil || len(imageLayer.RGBA) != 8 || imageLayer.RGBA[3] != 255 {
+	if imageLayer.gpuMotion != motion || len(imageLayer.RGBA) != 0 {
 		t.Fatalf("in-image hit state = motion:%p rgba:%v", imageLayer.gpuMotion, imageLayer.RGBA)
+	}
+}
+
+func TestDeferredMotionInputHitMatchesMaterialization(t *testing.T) {
+	services := DefaultServices()
+	base := []RenderMotionDraw{
+		{Width: 3, Height: 2, A: 1, D: 1, TX: 1, TY: 1, Opacity: 180,
+			RGBA: []byte{255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 128, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0}},
+		{Width: 2, Height: 1, A: 1, D: 1, TX: 2, TY: 1, Opacity: 160, Blend: MotionBlendScreen,
+			RGBA: []byte{10, 20, 30, 160, 20, 30, 40, 200}},
+	}
+	cases := []struct {
+		name     string
+		motion   *RenderMotion
+		province bool
+		retained bool
+	}{
+		{"translated-overlap-nearest", &RenderMotion{Scale: 2, Filter: 0, Draws: base}, false, true},
+		{"translated-overlap-linear", &RenderMotion{Scale: 2, Filter: 1, Draws: base}, false, true},
+		{"province", &RenderMotion{Scale: 2, Draws: base}, true, false},
+		{"scaled-fallback", &RenderMotion{Draws: []RenderMotionDraw{{Width: 2, Height: 1, A: 2, D: 1, Opacity: 255, RGBA: []byte{1, 2, 3, 255, 4, 5, 6, 0}}}}, false, false},
+		{"fractional-filter-fallback", &RenderMotion{Filter: 1, Draws: []RenderMotionDraw{{Width: 2, Height: 1, A: 1, D: 1, TX: 0.5, Opacity: 255, RGBA: []byte{1, 2, 3, 255, 4, 5, 6, 0}}}}, false, false},
+		{"viewport-fallback", &RenderMotion{Draws: []RenderMotionDraw{{Width: 1, Height: 1, A: 1, D: 1, HasViewport: true, Opacity: 255, RGBA: []byte{1, 2, 3, 255}}}}, false, false},
+		{"mesh-fallback", &RenderMotion{Draws: []RenderMotionDraw{{Width: 1, Height: 1, A: 1, D: 1, Vertices: []MotionVertex{{}}, Opacity: 255, RGBA: []byte{1, 2, 3, 255}}}}, false, false},
+		{"group-fallback", &RenderMotion{Draws: base, Items: []RenderMotionItem{{Group: &RenderMotionGroup{}}}}, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, threshold := range []int{1, 100, 127, 128, 159, 160, 200, 256} {
+				for y := int32(0); y < 4; y++ {
+					for x := int32(0); x < 5; x++ {
+						makeLayer := func() *Layer {
+							layer := NewLayer(0)
+							layer.Opacity = 200
+							layer.HitThreshold = threshold
+							if err := layer.setDeferredMotion(5, 4, tc.motion); err != nil {
+								t.Fatal(err)
+							}
+							if tc.province {
+								layer.Hit = HitProvince
+								layer.ProvinceWidth, layer.ProvinceHeight = 5, 4
+								layer.Province = make([]byte, 20)
+								layer.Province[0], layer.Province[6] = 1, 1
+							}
+							return layer
+						}
+						reference := makeLayer()
+						if err := reference.materializeGPUMotion(); err != nil {
+							t.Fatal(err)
+						}
+						want, err := services.hitTestLayer(nil, reference, x, y, nil)
+						if err != nil {
+							t.Fatal(err)
+						}
+						layer := makeLayer()
+						got, err := services.hitTestLayer(nil, layer, x, y, nil)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if (got != nil) != (want != nil) {
+							t.Fatalf("pixel (%d,%d), threshold %d: hit=%v, materialized=%v", x, y, threshold, got != nil, want != nil)
+						}
+						if (layer.gpuMotion != nil) != tc.retained {
+							t.Fatalf("pixel (%d,%d), threshold %d: retained=%v, want %v", x, y, threshold, layer.gpuMotion != nil, tc.retained)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestDeferredMotionInputHitReportsInvalidOffPixelDraw(t *testing.T) {
+	layer := NewLayer(0)
+	motion := &RenderMotion{Draws: []RenderMotionDraw{{Width: 1, Height: 1, A: 1, D: 1, TX: 20, Opacity: 255}}}
+	if err := layer.setDeferredMotion(2, 1, motion); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DefaultServices().hitTestLayer(nil, layer, 0, 0, nil); err == nil {
+		t.Fatal("invalid off-pixel source did not report a materialization error")
+	}
+}
+
+func TestDeferredMotionHitRunsOnHitTestOnlyForAcceptedPixels(t *testing.T) {
+	session := NewSession(DefaultServices(), 20_000)
+	defer session.Close()
+	if _, err := session.executeSource("<motion-hit-event>", `
+class MotionHitLayer extends Layer {
+	function MotionHitLayer(win, parent) { super.Layer(win, parent); setSize(2, 1); visible = true; }
+	function onHitTest(x, y, hit) { window.hitCalls++; return super.onHitTest(x, y, false); }
+}
+window = new Window();
+window.hitCalls = 0;
+root = new Layer(window); root.setSize(2, 1); root.eventTransparent = true;
+image = new MotionHitLayer(window, root);
+`, false); err != nil {
+		t.Fatal(err)
+	}
+	value, err := session.Evaluate("image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer := session.Services.Layer(tjs.ObjectID(value.ObjectRef().Object))
+	motion := &RenderMotion{Draws: []RenderMotionDraw{{Width: 2, Height: 1, A: 1, D: 1, Opacity: 255, RGBA: []byte{1, 2, 3, 255, 0, 0, 0, 0}}}}
+	if err := layer.setDeferredMotion(2, 1, motion); err != nil {
+		t.Fatal(err)
+	}
+	result, err := session.Evaluate("root.getLayerAt(1, 0) === null && window.hitCalls === 0 && root.getLayerAt(0, 0) === null && window.hitCalls === 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if truth, err := result.Truth(); err != nil || !truth {
+		t.Fatalf("hit callback result = %v, error = %v", truth, err)
+	}
+	if layer.gpuMotion != motion {
+		t.Fatal("hit callback materialized deferred motion")
 	}
 }
 

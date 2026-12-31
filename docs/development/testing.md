@@ -8,6 +8,13 @@ Run commands from the repository root. Choose packages for the surface being cha
 | Storage, resource formats and FFmpeg | `go test ./internal/assets ./internal/media/ffmpeg` |
 | Host rendering and launch flags | `go test ./internal/host ./internal/krkrgocli` |
 
+On a desktop with window and graphics access, enable the GPU pixel readback
+comparison for clipped layers, overlapping blends, transitions, and videos:
+
+```sh
+KRKRGO_TEST_GPU_READBACK=1 go test ./internal/host -run '^TestGPUCompositorReadback$' -count=1
+```
+
 ## Deterministic project replay
 
 ```sh
